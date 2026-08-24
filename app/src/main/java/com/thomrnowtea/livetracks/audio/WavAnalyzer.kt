@@ -105,18 +105,21 @@ object WavAnalyzer {
         return bytes.toString(Charsets.US_ASCII)
     }
 
-    private fun readSample(buffer: ByteBuffer, format: Int, bits: Int): Float = when {
-        format == 3 -> buffer.float.coerceIn(-1f, 1f)
-        bits == 8 -> ((buffer.get().toInt() and 0xFF) - 128) / 128f
-        bits == 16 -> buffer.short / 32_768f
-        bits == 24 -> {
-            val low = buffer.get().toInt() and 0xFF
-            val middle = buffer.get().toInt() and 0xFF
-            val high = buffer.get().toInt() and 0xFF
-            var value = low or (middle shl 8) or (high shl 16)
-            if (value and 0x80_0000 != 0) value = value or -0x100_0000
-            value / 8_388_608f
+    private fun readSample(buffer: ByteBuffer, format: Int, bits: Int): Float {
+        val sample = when {
+            format == 3 -> buffer.float
+            bits == 8 -> ((buffer.get().toInt() and 0xFF) - 128) / 128f
+            bits == 16 -> buffer.short / 32_768f
+            bits == 24 -> {
+                val low = buffer.get().toInt() and 0xFF
+                val middle = buffer.get().toInt() and 0xFF
+                val high = buffer.get().toInt() and 0xFF
+                var value = low or (middle shl 8) or (high shl 16)
+                if (value and 0x80_0000 != 0) value = value or -0x100_0000
+                value / 8_388_608f
+            }
+            else -> buffer.int / 2_147_483_648f
         }
-        else -> buffer.int / 2_147_483_648f
+        return if (sample.isFinite()) sample.coerceIn(-1f, 1f) else 0f
     }
 }

@@ -34,18 +34,47 @@ class UpdateInstallException(
     message: String,
 ) : Exception(message)
 
+internal fun signerLineageAllowsUpgrade(
+    installedCurrent: List<ByteArray>,
+    installedHasMultipleSigners: Boolean,
+    archiveCurrent: List<ByteArray>,
+    archiveHistory: List<ByteArray>,
+    archiveHasMultipleSigners: Boolean,
+): Boolean {
+    if (installedCurrent.isEmpty() || archiveCurrent.isEmpty()) return false
+    if (installedHasMultipleSigners || archiveHasMultipleSigners) {
+        return installedHasMultipleSigners && archiveHasMultipleSigners &&
+            installedCurrent.sameCertificateSet(archiveCurrent)
+    }
+    if (installedCurrent.size != 1 || archiveCurrent.size != 1) return false
+    val installedSigner = installedCurrent.single()
+    return archiveHistory.any { MessageDigest.isEqual(installedSigner, it) }
+}
+
+private fun List<ByteArray>.sameCertificateSet(other: List<ByteArray>): Boolean {
+    if (size != other.size) return false
+    val matched = BooleanArray(other.size)
+    for (certificate in this) {
+        val index = other.indices.firstOrNull { !matched[it] && MessageDigest.isEqual(certificate, other[it]) }
+            ?: return false
+        matched[index] = true
+    }
+    return true
+}
+
 class AppUpdateInstaller(private val context: Context) {
     private val downloadManager = context.getSystemService(DownloadManager::class.java)
     private val downloadState = context.getSharedPreferences(DOWNLOAD_STATE, Context.MODE_PRIVATE)
     private var verifiedApk: File? = null
-    private var verifiedReleaseCode: Long? = null
+    private var verifiedRelease: AppReleaseMetadata? = null
 
     suspend fun download(
         release: AppReleaseMetadata,
         progress: (UpdateDownloadProgress) -> Unit,
     ): File = withContext(Dispatchers.IO) {
         verifiedApk = null
-        verifiedReleaseCode = null
+        verifiedRelease = null
+        requireInstallableRelease(release)
         val externalDownloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: throw UpdateInstallException(UpdateFailure.DOWNLOAD, "App download directory is unavailable")
         val updatesDirectory = File(externalDownloads, UPDATE_DIRECTORY).apply { mkdirs() }
@@ -148,6 +177,10 @@ class AppUpdateInstaller(private val context: Context) {
 
     suspend fun validate(file: File, release: AppReleaseMetadata) = withContext(Dispatchers.IO) {
         try {
+            requireInstallableRelease(release)
+            if (!file.isFile || file.length() <= 0 || file.length() > MAX_APK_BYTES) {
+                throw UpdateInstallException(UpdateFailure.INVALID_PACKAGE, "Downloaded APK is missing or invalid")
+            }
             val actualDigest = sha256(file)
             if (!MessageDigest.isEqual(actualDigest.hexToBytes(), release.sha256.hexToBytes())) {
                 throw UpdateInstallException(UpdateFailure.CHECKSUM, "SHA-256 does not match release metadata")
@@ -160,19 +193,32 @@ class AppUpdateInstaller(private val context: Context) {
             if (archive.longVersionCodeCompat() != release.versionCode) {
                 throw UpdateInstallException(UpdateFailure.INVALID_PACKAGE, "APK version code does not match metadata")
             }
+            val installed = installedPackageInfo()
+            if (!isNewerRelease(installed.longVersionCodeCompat(), release)) {
+                throw UpdateInstallException(UpdateFailure.INVALID_PACKAGE, "APK is not newer than the installed app")
+            }
             if (archive.versionName != release.version) {
                 throw UpdateInstallException(UpdateFailure.INVALID_PACKAGE, "APK version name does not match metadata")
             }
-            if (!signerMatchesInstalledApp(archive)) {
+            if (!signerMatchesInstalledApp(archive, installed)) {
                 throw UpdateInstallException(UpdateFailure.SIGNATURE, "APK signing certificate does not match the installed app")
             }
             verifiedApk = file
-            verifiedReleaseCode = release.versionCode
+            verifiedRelease = release
+        } catch (cancelled: CancellationException) {
+            verifiedApk = null
+            verifiedRelease = null
+            throw cancelled
         } catch (failure: UpdateInstallException) {
             file.delete()
             verifiedApk = null
-            verifiedReleaseCode = null
+            verifiedRelease = null
             throw failure
+        } catch (failure: Exception) {
+            file.delete()
+            verifiedApk = null
+            verifiedRelease = null
+            throw UpdateInstallException(UpdateFailure.INVALID_PACKAGE, failure.message ?: "APK validation failed")
         }
     }
 
@@ -191,7 +237,8 @@ class AppUpdateInstaller(private val context: Context) {
 
     @Suppress("DEPRECATION")
     fun openInstaller(release: AppReleaseMetadata) {
-        val file = verifiedApk?.takeIf { verifiedReleaseCode == release.versionCode && it.isFile }
+        requireInstallableRelease(release)
+        val file = verifiedApk?.takeIf { verifiedRelease == release && it.isFile }
             ?: throw UpdateInstallException(UpdateFailure.INVALID_PACKAGE, "No verified APK is ready")
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", file)
         val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
@@ -252,27 +299,43 @@ class AppUpdateInstaller(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun signerMatchesInstalledApp(archive: PackageInfo): Boolean {
-        val installed = installedPackageInfo()
-        val installedCertificates = installed.certificateBytes()
-        val archiveCertificates = archive.certificateBytes()
-        return installedCertificates.isNotEmpty() && archiveCertificates.isNotEmpty() &&
-            archiveCertificates.any { candidate ->
-                installedCertificates.any { installedCertificate ->
-                    MessageDigest.isEqual(candidate, installedCertificate)
-                }
-            }
+    private fun signerMatchesInstalledApp(archive: PackageInfo, installed: PackageInfo): Boolean {
+        return signerLineageAllowsUpgrade(
+            installedCurrent = installed.currentCertificateBytes(),
+            installedHasMultipleSigners = installed.hasMultipleSignersCompat(),
+            archiveCurrent = archive.currentCertificateBytes(),
+            archiveHistory = archive.certificateHistoryBytes(),
+            archiveHasMultipleSigners = archive.hasMultipleSignersCompat(),
+        )
     }
 
     @Suppress("DEPRECATION")
-    private fun PackageInfo.certificateBytes(): List<ByteArray> =
+    private fun PackageInfo.currentCertificateBytes(): List<ByteArray> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val info = signingInfo ?: return emptyList()
-            val signatures = if (info.hasMultipleSigners()) info.apkContentsSigners else info.signingCertificateHistory
-            signatures?.map { it.toByteArray() }.orEmpty()
+            info.apkContentsSigners?.map { it.toByteArray() }.orEmpty()
         } else {
             signatures?.map { it.toByteArray() }.orEmpty()
         }
+
+    @Suppress("DEPRECATION")
+    private fun PackageInfo.certificateHistoryBytes(): List<ByteArray> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            signingInfo?.signingCertificateHistory?.map { it.toByteArray() }.orEmpty()
+        } else {
+            signatures?.map { it.toByteArray() }.orEmpty()
+        }
+
+    private fun PackageInfo.hasMultipleSignersCompat(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && signingInfo?.hasMultipleSigners() == true
+
+    private fun requireInstallableRelease(release: AppReleaseMetadata) {
+        try {
+            requireTrustedReleaseMetadata(release)
+        } catch (failure: UpdateRepositoryException) {
+            throw UpdateInstallException(UpdateFailure.INVALID_METADATA, failure.message ?: "Release metadata is invalid")
+        }
+    }
 
     @Suppress("DEPRECATION")
     private fun PackageInfo.longVersionCodeCompat(): Long =

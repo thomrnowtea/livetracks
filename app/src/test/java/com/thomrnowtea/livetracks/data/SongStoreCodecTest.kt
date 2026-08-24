@@ -12,6 +12,7 @@ import com.thomrnowtea.livetracks.domain.TimelineMarkerKind
 import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class SongStoreCodecTest {
@@ -48,6 +49,36 @@ class SongStoreCodecTest {
     @Test(expected = IllegalArgumentException::class)
     fun `unknown schema is rejected instead of silently misread`() {
         codec.decode("LIVETRACKS\t999\n")
+    }
+
+    @Test
+    fun `current schema checksum rejects a valid looking data mutation`() {
+        val encoded = codec.encode(listOf(Project("project", "Show")))
+        val tampered = encoded.replace("\t0.0\t0.0\t", "\t-1.0\t0.0\t")
+
+        assertThrows(IllegalArgumentException::class.java) { codec.decode(tampered) }
+    }
+
+    @Test
+    fun `header must be an exact record`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            codec.decode("garbage-LIVETRACKS\t6\n")
+        }
+    }
+
+    @Test
+    fun `schema six data remains readable after checksum schema upgrade`() {
+        val current = codec.encode(listOf(Project("project", "Show")))
+        val schemaSix = current.substringBefore("CHECKSUM\t").replaceFirst("LIVETRACKS\t7", "LIVETRACKS\t6")
+
+        assertEquals("Show", codec.decode(schemaSix).single().name)
+    }
+
+    @Test
+    fun `duplicate project ids are rejected before persistence`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            codec.encode(listOf(Project("duplicate", "One"), Project("duplicate", "Two")))
+        }
     }
 
     @Test

@@ -10,7 +10,23 @@ data class AppReleaseMetadata(
     val packageName: String,
     val releaseUrl: String,
     val prerelease: Boolean,
-)
+) {
+    init {
+        require(schemaVersion > 0)
+        require(VERSION.matches(version))
+        require(versionCode > 0)
+        require(tag == "v$version")
+        require(apkUrl.startsWith("https://"))
+        require(SHA_256.matches(sha256))
+        require(packageName.isNotBlank())
+        require(releaseUrl.startsWith("https://"))
+    }
+
+    private companion object {
+        val SHA_256 = Regex("^[0-9a-f]{64}$")
+        val VERSION = Regex("^[0-9A-Za-z][0-9A-Za-z.+-]{0,127}$")
+    }
+}
 
 enum class UpdateFailure {
     NETWORK,

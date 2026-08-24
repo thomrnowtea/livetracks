@@ -12,6 +12,11 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.DigestInputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 
 data class CachedWaveform(
@@ -26,21 +31,32 @@ data class CachedWaveform(
 class WaveformCache(context: Context) {
     private val resolver = context.applicationContext.contentResolver
     private val directory = File(context.applicationContext.filesDir, "waveforms-v$WAVEFORM_CACHE_SCHEMA").apply { mkdirs() }
+    private val writeLock = Any()
 
-    fun read(sourceUri: String): CachedWaveform? = runCatching {
+    fun read(sourceUri: String): CachedWaveform? {
         val file = cacheFile(sourceUri)
         if (!file.isFile) return null
-        val entry = file.inputStream().buffered().use(WaveformCacheCodec::read)
-        if (entry.sourceUri != sourceUri) return null
+        val entry = runCatching { file.inputStream().use(WaveformCacheCodec::read) }.getOrElse {
+            file.delete()
+            return null
+        }
+        if (entry.sourceUri != sourceUri) {
+            file.delete()
+            return null
+        }
         val (size, modifiedAt) = fingerprint(sourceUri)
-        if (size >= 0 && entry.sourceSize >= 0 && size != entry.sourceSize) return null
-        if (modifiedAt >= 0 && entry.sourceModifiedAt >= 0 && modifiedAt != entry.sourceModifiedAt) return null
-        entry
-    }.getOrNull()
+        if ((size >= 0 && entry.sourceSize >= 0 && size != entry.sourceSize) ||
+            (modifiedAt >= 0 && entry.sourceModifiedAt >= 0 && modifiedAt != entry.sourceModifiedAt)
+        ) {
+            file.delete()
+            return null
+        }
+        return entry
+    }
 
     fun write(sourceUri: String, metadata: SourceMetadata, peaks: List<Float>) {
         if (peaks.isEmpty() || peaks.size > MAX_WAVEFORM_PEAKS) return
-        runCatching {
+        runCatching { synchronized(writeLock) {
             directory.mkdirs()
             val target = cacheFile(sourceUri)
             val temporary = File(directory, "${target.name}.tmp")
@@ -48,12 +64,12 @@ class WaveformCache(context: Context) {
             temporary.outputStream().buffered().use { output ->
                 WaveformCacheCodec.write(CachedWaveform(sourceUri, size, modifiedAt, metadata, peaks), output)
             }
-            if (target.exists() && !target.delete()) error("Cannot replace waveform cache")
-            if (!temporary.renameTo(target)) {
-                temporary.delete()
-                error("Cannot commit waveform cache")
+            try {
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
-        }
+        } }
     }
 
     private fun fingerprint(sourceUri: String): Pair<Long, Long> = runCatching {
@@ -81,7 +97,14 @@ class WaveformCache(context: Context) {
 
 internal object WaveformCacheCodec {
     fun write(entry: CachedWaveform, output: OutputStream) {
-        DataOutputStream(BufferedOutputStream(output)).use { data ->
+        require(entry.sourceUri.isNotBlank() && entry.sourceUri.toByteArray(Charsets.UTF_8).size <= MAX_CACHE_URI_BYTES)
+        require(entry.sourceSize >= -1)
+        require(entry.sourceModifiedAt >= -1)
+        require(entry.peaks.size in 1..MAX_WAVEFORM_PEAKS)
+        require(entry.peaks.all { it.isFinite() && it in 0f..1f })
+        val digest = MessageDigest.getInstance("SHA-256")
+        val digestOutput = DigestOutputStream(BufferedOutputStream(output), digest)
+        DataOutputStream(digestOutput).use { data ->
             data.writeInt(WAVEFORM_CACHE_MAGIC)
             data.writeInt(WAVEFORM_CACHE_SCHEMA)
             data.writeUTF(entry.sourceUri)
@@ -91,21 +114,32 @@ internal object WaveformCacheCodec {
             data.writeInt(entry.metadata.sampleRate)
             data.writeLong(entry.metadata.durationFrames)
             data.writeInt(entry.peaks.size)
-            entry.peaks.forEach { data.writeFloat(it.coerceIn(0f, 1f)) }
+            entry.peaks.forEach(data::writeFloat)
+            data.flush()
+            digestOutput.on(false)
+            data.write(digest.digest())
         }
     }
 
     fun read(input: InputStream): CachedWaveform {
-        DataInputStream(BufferedInputStream(input)).use { data ->
+        val digest = MessageDigest.getInstance("SHA-256")
+        val digestInput = DigestInputStream(BufferedInputStream(input), digest)
+        DataInputStream(digestInput).use { data ->
             require(data.readInt() == WAVEFORM_CACHE_MAGIC)
             require(data.readInt() == WAVEFORM_CACHE_SCHEMA)
             val uri = data.readUTF()
+            require(uri.isNotBlank() && uri.toByteArray(Charsets.UTF_8).size <= MAX_CACHE_URI_BYTES)
             val size = data.readLong()
             val modifiedAt = data.readLong()
+            require(size >= -1)
+            require(modifiedAt >= -1)
             val metadata = SourceMetadata(data.readInt(), data.readInt(), data.readLong())
             val peakCount = data.readInt()
             require(peakCount in 1..MAX_WAVEFORM_PEAKS)
             val peaks = List(peakCount) { data.readFloat().also { require(it.isFinite() && it in 0f..1f) } }
+            digestInput.on(false)
+            val expectedDigest = ByteArray(SHA_256_BYTES).also(data::readFully)
+            require(MessageDigest.isEqual(digest.digest(), expectedDigest))
             require(data.read() == -1)
             return CachedWaveform(uri, size, modifiedAt, metadata, peaks)
         }
@@ -113,5 +147,7 @@ internal object WaveformCacheCodec {
 }
 
 private const val WAVEFORM_CACHE_MAGIC = 0x4C545746 // LTWF
-private const val WAVEFORM_CACHE_SCHEMA = 1
+private const val WAVEFORM_CACHE_SCHEMA = 2
 private const val MAX_WAVEFORM_PEAKS = 8_192
+private const val MAX_CACHE_URI_BYTES = 16_384
+private const val SHA_256_BYTES = 32

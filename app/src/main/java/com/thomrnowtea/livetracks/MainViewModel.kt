@@ -1,6 +1,7 @@
 package com.thomrnowtea.livetracks
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -10,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.thomrnowtea.livetracks.audio.AudioHardwareMonitor
 import com.thomrnowtea.livetracks.audio.AudioOutputDevice
 import com.thomrnowtea.livetracks.audio.AndroidAudioDecoder
+import com.thomrnowtea.livetracks.audio.AudioFocusLoss
 import com.thomrnowtea.livetracks.audio.EngineDiagnostics
 import com.thomrnowtea.livetracks.audio.NativeAudioController
 import com.thomrnowtea.livetracks.audio.PerformanceModeController
@@ -47,16 +49,30 @@ import java.util.ArrayDeque
 import java.io.FileInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToLong
 
 enum class Workspace { PROJECTS, PLAYLIST, TRACK, SETTINGS }
@@ -105,6 +121,7 @@ data class MainUiState(
     val stereoSplit: Boolean = false,
     val openingOutput: Boolean = false,
     val loading: Boolean = true,
+    val libraryLoadError: String? = null,
     val settings: AppSettings = AppSettings(),
     val appUpdateStatus: AppUpdateStatus = AppUpdateStatus.Idle,
     val renderingVoiceCueIds: Set<String> = emptySet(),
@@ -113,6 +130,13 @@ data class MainUiState(
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private data class LoadedAudio(val generation: Long, val selectionKey: String)
+
+    private data class PendingProjectSave(
+        val revision: Long,
+        val projects: List<Project>,
+    )
+
     private data class TimelineEditSnapshot(
         val projectId: String,
         val playlist: List<MasterTrack>,
@@ -125,17 +149,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val releaseRepository = GitHubAppReleaseRepository("LiveTracks/${BuildConfig.VERSION_NAME}")
     private val updateInstaller = AppUpdateInstaller(application)
     private val resolver = application.contentResolver
+    private val instrumentationProtectedSourceUris: Set<String> = if (BuildConfig.DEBUG) {
+        application.getSharedPreferences(INSTRUMENTATION_SAFETY_PREFERENCES, Context.MODE_PRIVATE)
+            .getStringSet(INSTRUMENTATION_PROTECTED_SOURCE_URIS, emptySet())
+            .orEmpty()
+            .toSet()
+    } else {
+        emptySet()
+    }
     private val androidAudioDecoder = AndroidAudioDecoder(resolver, java.io.File(application.cacheDir, "decoded_audio"))
     private val waveformCache = WaveformCache(application)
     private val voiceCueRenderer = VoiceCueRenderer(application)
     private val performanceMode = PerformanceModeController(application)
     private val audio = NativeAudioController()
     private val hardware = AudioHardwareMonitor(application, ::onDevicesChanged)
-    private var requestedSampleRate = 0
+    @Volatile private var requestedSampleRate = 0
     private var previousDeviceIds: Set<Int>? = null
-    private var loadedSelectionKey: String? = null
-    private var saveJob: Job? = null
+    private val loadedAudio = AtomicReference<LoadedAudio?>(null)
+    private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistenceMutex = Mutex()
+    private val saveRevision = AtomicLong(0L)
+    private val pendingProjectSave = AtomicReference<PendingProjectSave?>(null)
+    private val saveDrainRunning = AtomicBoolean(false)
+    private var saveDebounceJob: Job? = null
     private var updateJob: Job? = null
+    private val audioPreparationJob = AtomicReference<Job?>(null)
+    private val audioPreparationGeneration = AtomicLong(0L)
+    private val audioPreparationMutex = Mutex()
+    private val closeOutputAfterPreparation = AtomicBoolean(false)
+    private val naturalCompletionAudio = AtomicReference<LoadedAudio?>(null)
     private val analysisCache = ConcurrentHashMap<String, WavAnalysis>()
     private val undoTimelineEdits = ArrayDeque<TimelineEditSnapshot>()
     private val redoTimelineEdits = ArrayDeque<TimelineEditSnapshot>()
@@ -143,10 +185,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val state: StateFlow<MainUiState> = _state.asStateFlow()
 
     init {
+        performanceMode.setOnAudioFocusLossListener(::onAudioFocusLost)
         _state.update { it.copy(settings = settingsRepository.read(), notificationPolicyAccessGranted = performanceMode.hasNotificationPolicyAccess) }
         hardware.start()
         viewModelScope.launch {
-            val storedProjects = runCatching { repository.getProjects() }.getOrElse { emptyList() }
+            val storedProjects = try {
+                repository.getProjects()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                val errorMessage = uiText(
+                    "No se pudo abrir la biblioteca. Tus archivos no fueron sobrescritos; reinicia la app antes de continuar.",
+                    "The project library could not be opened. Your files were not overwritten; restart the app before continuing.",
+                )
+                _state.update {
+                    it.copy(
+                        loading = false,
+                        libraryLoadError = errorMessage,
+                        safetyStatus = SafetyStatus.UNSAFE,
+                        message = errorMessage,
+                    )
+                }
+                return@launch
+            }
             val projects = storedProjects.map { project ->
                 project.copy(playlist = project.playlist.map { master ->
                     if (master.metronomeOverride == null) {
@@ -154,7 +215,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else master
                 })
             }
-            if (projects != storedProjects) repository.replaceProjects(projects)
+            if (projects != storedProjects) {
+                try {
+                    repository.replaceProjects(projects)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    val errorMessage = uiText(
+                        "No se pudo actualizar la biblioteca. Tus archivos no fueron sobrescritos; reinicia la app antes de continuar.",
+                        "The project library could not be upgraded. Your files were not overwritten; restart the app before continuing.",
+                    )
+                    _state.update {
+                        it.copy(
+                            loading = false,
+                            libraryLoadError = errorMessage,
+                            safetyStatus = SafetyStatus.UNSAFE,
+                            message = errorMessage,
+                        )
+                    }
+                    return@launch
+                }
+            }
             val project = projects.firstOrNull()
             val master = project?.playlist?.firstOrNull()
             val cachedAnalyses = withContext(Dispatchers.IO) {
@@ -177,21 +258,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     selectedTimelineTrackId = master?.tracks?.firstOrNull()?.id,
                     tracks = mixerTracks(master, analysisCache),
                     loading = false,
+                    libraryLoadError = null,
                     message = if (projects.isEmpty()) uiText("Crea tu primer proyecto", "Create your first project")
                     else uiText("Listo para configurar el show", "Ready to configure the show"),
                 )
             }
+            releaseUnusedReadPermissions(projects)
             analyzeTracks(master)
         }
         if (_state.value.settings.automaticUpdateChecks) checkForUpdates(manual = false)
         viewModelScope.launch {
             while (isActive) {
                 if (_state.value.diagnostics.outputOpen) {
-                    val previousDiagnostics = _state.value.diagnostics
                     val diagnostics = audio.diagnostics(requestedSampleRate)
-                    val completedNaturally = previousDiagnostics.toneEnabled &&
-                        !diagnostics.toneEnabled && diagnostics.durationFrames > 0 &&
-                        diagnostics.renderedFrames >= diagnostics.durationFrames
+                    val unexpectedOutputFailure = !diagnostics.outputOpen && diagnostics.lastError.isNotBlank()
+                    if (unexpectedOutputFailure) {
+                        loadedAudio.set(null)
+                        naturalCompletionAudio.set(null)
+                        performanceMode.deactivate()
+                    }
+                    val expectedCompletion = naturalCompletionAudio.get()
+                    val completedNaturally = shouldAdvanceAfterNaturalCompletion(
+                        expectedSelectionKey = expectedCompletion?.selectionKey,
+                        currentSelectionKey = selectionKey(),
+                        diagnostics = diagnostics,
+                    )
                     val peaks = audio.trackPeaks()
                     _state.update { current ->
                         current.copy(
@@ -200,9 +291,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 (diagnostics.renderedFrames.toDouble() * TIMELINE_SAMPLE_RATE / rate).roundToLong()
                             } ?: current.timelineCursorFrames,
                             tracks = current.tracks.mapIndexed { index, track -> track.copy(peak = peaks.getOrElse(index) { 0f }) },
+                            safetyStatus = if (unexpectedOutputFailure) SafetyStatus.UNSAFE else current.safetyStatus,
+                            message = if (unexpectedOutputFailure) {
+                                uiText(
+                                    "FALLO DE SALIDA · audio detenido · ${diagnostics.lastError}",
+                                    "OUTPUT FAILURE · audio stopped · ${diagnostics.lastError}",
+                                )
+                            } else current.message,
                         )
                     }
-                    if (completedNaturally) continuePlaylistAfterCompletion()
+                    if (completedNaturally && naturalCompletionAudio.compareAndSet(expectedCompletion, null)) {
+                        continuePlaylistAfterCompletion()
+                    }
                     else if (!diagnostics.toneEnabled && !_state.value.openingOutput) performanceMode.deactivate()
                 }
                 delay(33)
@@ -351,28 +451,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importTracks(uris: List<Uri>) {
         val master = selectedMasterTrack()
-        if (master == null || uris.isEmpty()) {
+        if (master == null) {
             _state.update { it.copy(workspace = Workspace.PLAYLIST, message = uiText("Selecciona una pista master antes de importar stems", "Select a master track before importing stems")) }
             return
         }
-        val imported = uris.take(16 - master.tracks.size).mapNotNull { uri ->
-            runCatching {
-                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) cursor.getString(0) else null
-                } ?: uri.lastPathSegment ?: uiText("Stem de audio", "Audio stem")
-                val type = when {
-                    name.contains("click", true) -> TrackType.CLICK
-                    name.contains("cue", true) -> TrackType.CUE
-                    else -> _state.value.settings.defaultStemType
-                }
-                Track.create(UUID.randomUUID().toString(), name, type, uri.toString()).let { track ->
-                    if (type == TrackType.MUSIC) track.copy(monitorSendDb = _state.value.settings.defaultMonitorSendDb) else track
-                }
-            }.getOrNull()
+        if (uris.isEmpty()) return
+        val availableSlots = (16 - master.tracks.size).coerceAtLeast(0)
+        if (availableSlots == 0) {
+            _state.update { it.copy(message = uiText("Máximo de 16 stems", "Maximum of 16 stems")) }
+            return
+        }
+        var permissionFailures = 0
+        val imported = uris.take(availableSlots).mapNotNull { uri ->
+            if (!retainReadPermission(uri)) {
+                permissionFailures++
+                return@mapNotNull null
+            }
+            val name = displayName(uri) ?: uri.lastPathSegment ?: uiText("Stem de audio", "Audio stem")
+            val type = when {
+                name.contains("click", true) -> TrackType.CLICK
+                name.contains("cue", true) -> TrackType.CUE
+                else -> _state.value.settings.defaultStemType
+            }
+            Track.create(UUID.randomUUID().toString(), name, type, uri.toString()).let { track ->
+                if (type == TrackType.MUSIC) track.copy(monitorSendDb = _state.value.settings.defaultMonitorSendDb) else track
+            }
         }
         if (imported.isEmpty()) {
-            _state.update { it.copy(message = uiText("No se pudo conservar acceso a los archivos", "Could not retain access to the files")) }; return
+            _state.update {
+                it.copy(
+                    message = uiText(
+                        "No se agregaron stems: Android no permitió conservar acceso a los archivos. Vuelve a elegirlos desde Archivos.",
+                        "No stems were added: Android could not retain access to the files. Choose them again from Files.",
+                    ),
+                )
+            }
+            return
         }
         recordTimelineEdit()
         updateSelectedMaster { it.copy(tracks = it.tracks + imported) }
@@ -381,7 +495,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 workspace = Workspace.TRACK,
                 trackWorkspace = if (it.settings.openTimelineAfterImport) TrackWorkspace.TIMELINE else TrackWorkspace.MIXER,
                 selectedTimelineTrackId = it.selectedTimelineTrackId ?: imported.first().id,
-                message = "${imported.size} ${uiText("stems agregados", "stems added")}",
+                message = if (permissionFailures == 0) {
+                    "${imported.size} ${uiText("stems agregados", "stems added")}"
+                } else {
+                    uiText(
+                        "${imported.size} stems agregados · $permissionFailures omitidos porque Android no permitió conservar el acceso",
+                        "${imported.size} stems added · $permissionFailures skipped because Android could not retain access",
+                    )
+                },
             )
         }
         invalidateAudio(); saveNow()
@@ -392,17 +513,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val selectedId = trackId
         val master = selectedMasterTrack() ?: return
         val existing = master.tracks.firstOrNull { it.id == selectedId } ?: return
-        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) cursor.getString(0) else null
-        } ?: uri.lastPathSegment ?: existing.name
+        if (!retainReadPermission(uri)) {
+            _state.update {
+                it.copy(
+                    message = uiText(
+                        "No se reemplazó el stem: Android no permitió conservar acceso al archivo. El audio anterior sigue intacto.",
+                        "Stem not replaced: Android could not retain access to the file. The previous audio is unchanged.",
+                    ),
+                )
+            }
+            return
+        }
+        val name = displayName(uri) ?: uri.lastPathSegment ?: existing.name
         recordTimelineEdit()
         updateSelectedMaster { current ->
             current.copy(tracks = current.tracks.map { track ->
                 if (track.id != selectedId) track else track.copy(name = name, sourceUri = uri.toString(), sourceMetadata = null)
             })
         }
-        existing.sourceUri?.let(analysisCache::remove)
+        val previousUri = existing.sourceUri
+        if (previousUri != null) {
+            analysisCache.remove(previousUri)
+            androidAudioDecoder.invalidate(Uri.parse(previousUri))
+        }
+        if (previousUri != uri.toString()) {
+            analysisCache.remove(uri.toString())
+            androidAudioDecoder.invalidate(uri)
+        }
         _state.update { it.copy(message = uiText("Audio del stem reemplazado", "Stem audio replaced")) }
         invalidateAudio()
         saveNow()
@@ -437,7 +574,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeTrack(trackId: String) {
-        if (selectedMasterTrack()?.tracks?.none { it.id == trackId } != false) return
+        val removed = selectedMasterTrack()?.tracks?.firstOrNull { it.id == trackId } ?: return
         recordTimelineEdit()
         updateSelectedMaster {
             it.copy(
@@ -447,6 +584,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _state.update { current ->
             current.copy(selectedTimelineTrackId = if (current.selectedTimelineTrackId == trackId) current.tracks.firstOrNull()?.id else current.selectedTimelineTrackId)
+        }
+        removed.sourceUri?.let { sourceUri ->
+            analysisCache.remove(sourceUri)
+            androidAudioDecoder.invalidate(Uri.parse(sourceUri))
         }
         invalidateAudio(); saveNow()
     }
@@ -513,7 +654,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recordTimelineEdit()
         updateTrack(index) { it.copy(startOffsetFrames = nextOffset) }
         val selected = selectedMasterTrack() ?: return
-        if (loadedSelectionKey == selectionKey()) {
+        if (loadedAudio.get()?.selectionKey == selectionKey()) {
             val rate = _state.value.diagnostics.actualSampleRate.takeIf { it > 0 } ?: TIMELINE_SAMPLE_RATE
             val track = selected.tracks.getOrNull(index) ?: return
             audio.setTrackStartOffset(index, (track.startSeconds() * rate).toLong())
@@ -703,7 +844,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun playPause() {
         val current = _state.value
         if (current.openingOutput) return
-        if (current.diagnostics.outputOpen && loadedSelectionKey == selectionKey()) {
+        if (current.diagnostics.outputOpen && loadedAudio.get()?.selectionKey == selectionKey()) {
             val play = !current.diagnostics.toneEnabled
             if (play && current.diagnostics.durationFrames > 0 && current.diagnostics.renderedFrames >= current.diagnostics.durationFrames) {
                 audio.resetTransport()
@@ -712,7 +853,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val exclusiveReady = if (play) performanceMode.activate(current.settings.exclusivePerformanceMode) else true
             if (!play) performanceMode.deactivate()
             audio.setToneEnabled(play)
-            _state.update { it.copy(diagnostics = audio.diagnostics(requestedSampleRate), message = when {
+            val diagnostics = audio.diagnostics(requestedSampleRate)
+            naturalCompletionAudio.set(loadedAudio.get().takeIf { play && diagnostics.durationFrames > 0 })
+            _state.update { it.copy(diagnostics = diagnostics, message = when {
                 !play -> uiText("PAUSA", "PAUSED")
                 !exclusiveReady -> uiText(
                     "REPRODUCIENDO · concede acceso a No molestar para el modo exclusivo",
@@ -730,15 +873,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (master.tracks.isEmpty()) {
             _state.update { it.copy(workspace = Workspace.TRACK, message = uiText("Importa al menos un stem de audio", "Import at least one audio stem")) }; return
         }
+        if (master.tracks.none { it.sourceUri != null } && master.durationSeconds() <= 0.0) {
+            _state.update { it.copy(workspace = Workspace.TRACK, message = uiText("Define una duración para el stem vacío", "Set a duration for the empty stem")) }
+            return
+        }
+        val preparationGeneration = cancelAudioPreparation()
+        val preparationSelectionKey = selectionKey()
+        val preparationProjectId = project.id
+        val preparationMasterId = master.id
         _state.update { it.copy(openingOutput = true, message = "${uiText("Preparando", "Preparing")} ${master.tracks.size} stems...") }
-        viewModelScope.launch(Dispatchers.IO) {
+        val preparationJob = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                audioPreparationMutex.withLock {
+                    try {
+                    if (closeOutputAfterPreparation.getAndSet(false)) {
+                        audio.panic()
+                        audio.resetTransport()
+                        audio.clearTracks()
+                        audio.close()
+                    }
+                    ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
             // Complete DND/exclusive transitions before creating the Oboe stream.
             // Some Android builds stop an already-open stream for the transition.
             val exclusiveReady = performanceMode.activate(current.settings.exclusivePerformanceMode)
+            ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
             requestedSampleRate = hardware.nativeOutputSampleRate()
             var diagnostics = audio.open(requestedSampleRate)
             var error: String? = if (!diagnostics.outputOpen) diagnostics.lastError else null
-            var exclusiveWarning = !exclusiveReady
+            val exclusiveWarning = !exclusiveReady
             val metadata = mutableMapOf<String, SourceMetadata>()
             val voiceMarkers = master.markers
                 .filter(TimelineMarker::voiceCueEnabled)
@@ -747,6 +909,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (error == null) {
                 audio.resetTransport(); audio.clearTracks()
                 master.tracks.forEachIndexed { index, track ->
+                    ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
                     if (error != null) return@forEachIndexed
                     if (track.sourceUri == null) return@forEachIndexed
                     var decodeError: String? = null
@@ -765,6 +928,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     if (result == 0) {
+                        ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
                         val raw = audio.trackMetadata(index)
                         if (raw.size >= 3 && raw[0] > 0) metadata[track.id] = SourceMetadata(raw[0].toInt(), raw[1].toInt(), raw[2])
                     } else {
@@ -772,6 +936,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 voiceMarkers.forEachIndexed { cueIndex, marker ->
+                    ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
                     if (error != null) return@forEachIndexed
                     val file = voiceCueRenderer.cueFile(marker.id)
                     if (!file.isFile) {
@@ -792,22 +957,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (error == null) {
-                val inspected = master.copy(tracks = master.tracks.map { track -> metadata[track.id]?.let { track.copy(sourceMetadata = it) } ?: track })
-                replaceSelectedMaster(inspected)
-                repository.replaceProjects(_state.value.projects)
-                configureNativeMixer(project, inspected, voiceMarkers)
+                ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
+                var preparedProject: Project? = null
+                var inspected: MasterTrack? = null
+                _state.update { state ->
+                    if (!audioPreparationIsCurrent(
+                            preparationGeneration,
+                            audioPreparationGeneration.get(),
+                            preparationSelectionKey,
+                            "${state.selectedProjectId}/${state.selectedMasterTrackId}",
+                        )
+                    ) return@update state
+                    state.copy(projects = state.projects.map { item ->
+                        if (item.id != preparationProjectId) item else item.copy(
+                            playlist = item.playlist.map { candidate ->
+                                if (candidate.id != preparationMasterId) candidate else candidate.copy(
+                                    tracks = candidate.tracks.map { track ->
+                                        metadata[track.id]?.let { track.copy(sourceMetadata = it) } ?: track
+                                    },
+                                ).also { inspected = it }
+                            },
+                        ).also { preparedProject = it }
+                    })
+                }
+                ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
+                val currentProject = preparedProject ?: throw CancellationException("Prepared project disappeared")
+                val preparedMaster = inspected ?: throw CancellationException("Prepared selection disappeared")
+                saveNow()
+                ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
+                configureNativeMixer(currentProject, preparedMaster, voiceMarkers)
                 val outputRate = diagnostics.actualSampleRate.takeIf { it > 0 } ?: requestedSampleRate
                 if (outputRate > 0 && _state.value.timelineCursorFrames > 0) {
                     audio.seekTransport((_state.value.timelineCursorFrames.toDouble() * outputRate / TIMELINE_SAMPLE_RATE).roundToLong())
                 }
+                ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
                 audio.setToneEnabled(true)
-                loadedSelectionKey = selectionKey()
+                val preparedAudio = LoadedAudio(preparationGeneration, preparationSelectionKey)
+                loadedAudio.set(preparedAudio)
                 diagnostics = audio.diagnostics(requestedSampleRate)
+                naturalCompletionAudio.set(preparedAudio.takeIf { diagnostics.durationFrames > 0 })
             } else {
-                audio.resetTransport(); performanceMode.deactivate(); loadedSelectionKey = null
+                audio.resetTransport(); audio.clearTracks(); performanceMode.deactivate(); loadedAudio.set(null)
+                naturalCompletionAudio.set(null)
+                diagnostics = audio.diagnostics(requestedSampleRate)
             }
-            _state.update {
-                it.copy(openingOutput = false, diagnostics = diagnostics,
+            ensureAudioPreparationCurrent(preparationGeneration, preparationSelectionKey)
+            _state.update { state ->
+                if (!audioPreparationIsCurrent(
+                        preparationGeneration,
+                        audioPreparationGeneration.get(),
+                        preparationSelectionKey,
+                        "${state.selectedProjectId}/${state.selectedMasterTrackId}",
+                    )
+                ) return@update state
+                state.copy(openingOutput = false, diagnostics = diagnostics,
                     safetyStatus = if (error == null) SafetyStatus.WARNING else SafetyStatus.UNSAFE,
                     message = error ?: if (exclusiveWarning) {
                         uiText(
@@ -816,13 +1019,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     } else "${uiText("REPRODUCIENDO", "PLAYING")} · ${master.name}")
             }
+                    } catch (cancelled: CancellationException) {
+                        discardPreparedAudioLocked(preparationGeneration)
+                        throw cancelled
+                    }
+                }
+            } catch (_: CancellationException) {
+                // A selection change, Stop, or Panic superseded this preparation.
+                // The new generation owns the engine and is the only one allowed to publish UI state.
+                val preparedAudio = loadedAudio.get()?.takeIf { it.generation == preparationGeneration }
+                if (preparedAudio != null) loadedAudio.compareAndSet(preparedAudio, null)
+                val completionAudio = naturalCompletionAudio.get()?.takeIf { it.generation == preparationGeneration }
+                if (completionAudio != null) naturalCompletionAudio.compareAndSet(completionAudio, null)
+            } finally {
+                currentCoroutineContext()[Job]?.let { finishingJob ->
+                    audioPreparationJob.compareAndSet(finishingJob, null)
+                }
+            }
         }
+        audioPreparationJob.set(preparationJob)
+        preparationJob.start()
     }
 
     fun stop() {
-        audio.resetTransport()
+        val preparationWasActive = audioPreparationJob.get()?.isActive == true
+        val generation = cancelAudioPreparation()
         performanceMode.deactivate()
-        _state.update { it.copy(diagnostics = audio.diagnostics(requestedSampleRate), timelineCursorFrames = 0,
+        if (preparationWasActive) {
+            audio.panic()
+            loadedAudio.set(null)
+            scheduleEngineCleanup(generation, clearTracks = true)
+        } else {
+            audio.resetTransport()
+        }
+        _state.update { it.copy(diagnostics = it.diagnostics.stoppedAtStart(), timelineCursorFrames = 0,
             tracks = it.tracks.map { t -> t.copy(peak = 0f) }, message = "${uiText("DETENIDO", "STOPPED")} · 00:00") }
     }
 
@@ -832,9 +1062,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun panic() {
+        val preparationWasActive = audioPreparationJob.get()?.isActive == true
+        val generation = cancelAudioPreparation()
         audio.panic()
+        loadedAudio.set(null)
         performanceMode.deactivate()
-        _state.update { it.copy(diagnostics = audio.diagnostics(requestedSampleRate), safetyStatus = SafetyStatus.UNSAFE,
+        if (preparationWasActive) scheduleEngineCleanup(generation, clearTracks = true)
+        else {
+            audio.resetTransport()
+            audio.clearTracks()
+        }
+        _state.update { it.copy(diagnostics = it.diagnostics.stoppedAtStart(clearDuration = true), safetyStatus = SafetyStatus.UNSAFE,
             message = uiText("MUTE ALL · revalidación requerida", "MUTE ALL · revalidation required")) }
     }
 
@@ -873,8 +1111,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setStereoSplit(enabled: Boolean) {
+        if (_state.value.stereoSplit == enabled) return
+        stopForRoutingRevalidation(
+            spanish = if (enabled) {
+                "STEREO SPLIT · salida detenida · pulsa Play para revalidar"
+            } else {
+                "SINGLE MIX · salida detenida · pulsa Play para revalidar"
+            },
+            english = if (enabled) {
+                "STEREO SPLIT · output stopped · press Play to revalidate"
+            } else {
+                "SINGLE MIX · output stopped · press Play to revalidate"
+            },
+        )
         audio.setOutputMode(enabled)
-        _state.update { it.copy(stereoSplit = enabled, message = if (enabled) "STEREO SPLIT · L MAIN / R MONITOR" else "SINGLE MIX") }
+        _state.update { it.copy(stereoSplit = enabled) }
     }
 
     fun setLanguage(value: AppLanguage) {
@@ -1033,12 +1284,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateMasterMetronome(transform: (MetronomeSettings) -> MetronomeSettings) {
         val project = selectedProject() ?: return
-        updateSelectedMaster { it.copy(metronomeOverride = transform(it.metronome(project.defaultMetronome))) }
-        applyLiveMetronome(); scheduleSave()
+        val before = selectedMasterTrack()?.metronome(project.defaultMetronome) ?: return
+        val after = transform(before)
+        updateSelectedMaster { it.copy(metronomeOverride = after) }
+        if (before.mainEnabled != after.mainEnabled) {
+            stopForRoutingRevalidation(
+                spanish = "RUTEO DE CLICK CAMBIADO · salida detenida · pulsa Play para revalidar",
+                english = "CLICK ROUTING CHANGED · output stopped · press Play to revalidate",
+            )
+        } else {
+            applyLiveMetronome()
+        }
+        scheduleSave()
     }
 
     fun updateDefaultMetronome(transform: (MetronomeSettings) -> MetronomeSettings) {
-        updateSelectedProject { it.copy(defaultMetronome = transform(it.defaultMetronome)) }
+        val project = selectedProject() ?: return
+        val selectedMaster = selectedMasterTrack()
+        val before = selectedMaster?.metronome(project.defaultMetronome)
+        val updatedDefault = transform(project.defaultMetronome)
+        updateSelectedProject { it.copy(defaultMetronome = updatedDefault) }
+        val after = selectedMasterTrack()?.metronome(updatedDefault)
+        if (before != null && after != null && before.mainEnabled != after.mainEnabled) {
+            stopForRoutingRevalidation(
+                spanish = "RUTEO DE CLICK CAMBIADO · salida detenida · pulsa Play para revalidar",
+                english = "CLICK ROUTING CHANGED · output stopped · press Play to revalidate",
+            )
+        } else if (before != after) {
+            applyLiveMetronome()
+        }
         scheduleSave()
     }
 
@@ -1082,13 +1356,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private fun applyLiveMaster() {
-        if (loadedSelectionKey != selectionKey()) return
+        if (loadedAudio.get()?.selectionKey != selectionKey()) return
         val project = selectedProject() ?: return; val master = selectedMasterTrack() ?: return
         audio.setMasterGainPan(AudioMath.dbToLinear((project.masterGainDb + master.gainDb).coerceIn(-120f, 6f)), (project.masterPan + master.pan).coerceIn(-1f, 1f))
     }
 
     private fun applyLiveMetronome() {
-        if (loadedSelectionKey != selectionKey()) return
+        if (loadedAudio.get()?.selectionKey != selectionKey()) return
         val project = selectedProject() ?: return; val master = selectedMasterTrack() ?: return
         configureNativeMetronome(master.metronome(project.defaultMetronome), nativeClickAllowed = master.clickReferenceTrackId == null)
     }
@@ -1135,6 +1409,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun selectedProject() = _state.value.projects.firstOrNull { it.id == _state.value.selectedProjectId }
     private fun selectedMasterTrack() = selectedProject()?.playlist?.firstOrNull { it.id == _state.value.selectedMasterTrackId }
     private fun selectionKey() = "${_state.value.selectedProjectId}/${_state.value.selectedMasterTrackId}"
+
+    private fun retainReadPermission(uri: Uri): Boolean {
+        if (!uri.scheme.equals(CONTENT_URI_SCHEME, ignoreCase = true)) return true
+        runCatching {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val persisted = runCatching {
+            resolver.persistedUriPermissions.any { permission ->
+                permission.isReadPermission && permission.uri.normalizeScheme() == uri.normalizeScheme()
+            }
+        }.getOrDefault(false)
+        return sourceUriHasDurableReadAccess(uri.scheme, persisted)
+    }
+
+    private fun referencedSourceUris(durableProjects: List<Project> = emptyList()): Set<String> = buildSet {
+        fun includePlaylist(playlist: List<MasterTrack>) {
+            playlist.forEach { master ->
+                master.tracks.mapNotNullTo(this, Track::sourceUri)
+            }
+        }
+        durableProjects.forEach { includePlaylist(it.playlist) }
+        _state.value.projects.forEach { includePlaylist(it.playlist) }
+        undoTimelineEdits.forEach { includePlaylist(it.playlist) }
+        redoTimelineEdits.forEach { includePlaylist(it.playlist) }
+        // Instrumentation uses an empty deterministic library. Preserve grants belonging to the
+        // real debug fixture while that temporary library is active; release builds never read it.
+        addAll(instrumentationProtectedSourceUris)
+    }
+
+    /**
+     * Persisted document grants are finite. Keep grants that are still reachable from the live
+     * library, the last confirmed durable snapshot, or undo/redo history. This must run on the
+     * main dispatcher so SAF acquisition and timeline history cannot interleave with cleanup.
+     */
+    private fun releaseUnusedReadPermissions(durableProjects: List<Project> = emptyList()) {
+        val referenced = referencedSourceUris(durableProjects)
+        val persistedPermissions = runCatching { resolver.persistedUriPermissions }.getOrDefault(emptyList())
+        val unused = unusedPersistedSourceUris(
+            persistedPermissions.mapTo(mutableSetOf()) { permission -> permission.uri.toString() },
+            referenced,
+        )
+        persistedPermissions
+            .asSequence()
+            .filter { it.isReadPermission }
+            .filter { it.uri.scheme.equals(CONTENT_URI_SCHEME, ignoreCase = true) }
+            .filter { it.uri.toString() in unused }
+            .forEach { permission ->
+                runCatching {
+                    resolver.releasePersistableUriPermission(
+                        permission.uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+    }
+
+    private fun displayName(uri: Uri): String? = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
 
     private fun timelineSnapshot(): TimelineEditSnapshot? {
         val projectId = _state.value.selectedProjectId ?: return null
@@ -1198,7 +1533,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val candidates = master?.tracks?.filter { it.sourceUri != null }.orEmpty()
         if (candidates.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val metadata = mutableMapOf<String, SourceMetadata>()
+            val metadata = mutableMapOf<String, Pair<String, SourceMetadata>>()
             candidates.forEach { track ->
                 val uri = track.sourceUri ?: return@forEach
                 val analysis = analysisCache[uri]
@@ -1211,28 +1546,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     FileInputStream(androidAudioDecoder.decodedWav(Uri.parse(uri))).use(WavAnalyzer::analyze)
                 }.getOrNull()?.also { analyzed -> waveformCache.write(uri, analyzed.metadata, analyzed.peaks) }
                 analysis?.also { analysisCache[uri] = it }
-                if (analysis != null) metadata[track.id] = analysis.metadata
+                if (analysis != null) metadata[track.id] = uri to analysis.metadata
             }
             if (metadata.isEmpty()) return@launch
             _state.update { current ->
                 val projects = current.projects.map { project ->
                     project.copy(playlist = project.playlist.map { item ->
-                        item.copy(tracks = item.tracks.map { track -> metadata[track.id]?.let { track.copy(sourceMetadata = it) } ?: track })
+                        item.copy(tracks = item.tracks.map { track ->
+                            metadata[track.id]
+                                ?.takeIf { (sourceUri) -> track.sourceUri == sourceUri }
+                                ?.let { (_, sourceMetadata) -> track.copy(sourceMetadata = sourceMetadata) }
+                                ?: track
+                        })
                     })
                 }
                 val selected = projects.firstOrNull { it.id == current.selectedProjectId }
                     ?.playlist?.firstOrNull { it.id == current.selectedMasterTrackId }
                 current.copy(projects = projects, tracks = mixerTracks(selected, analysisCache))
             }
-            repository.replaceProjects(_state.value.projects)
+            saveNow()
         }
     }
 
     private fun invalidateAudio(preservePerformanceMode: Boolean = false) {
-        audio.resetTransport()
+        val preparationWasActive = audioPreparationJob.get()?.isActive == true
+        val generation = cancelAudioPreparation()
         if (!preservePerformanceMode) performanceMode.deactivate()
+        loadedAudio.set(null)
+        if (preparationWasActive) {
+            audio.panic()
+            scheduleEngineCleanup(generation, clearTracks = true)
+        } else {
+            audio.resetTransport()
+            audio.clearTracks()
+        }
+        _state.update { it.copy(diagnostics = it.diagnostics.stoppedAtStart(clearDuration = true)) }
+    }
+
+    /**
+     * MAIN/MONITOR routing is stage-critical. Any routing mutation closes the current stream and
+     * requires the next explicit Play action to reopen and revalidate the physical output.
+     */
+    private fun stopForRoutingRevalidation(spanish: String, english: String) {
+        val preparationWasActive = audioPreparationJob.get()?.isActive == true
+        if (preparationWasActive) closeOutputAfterPreparation.set(true)
+        val generation = cancelAudioPreparation()
+        audio.panic()
+        performanceMode.deactivate()
+        loadedAudio.set(null)
+        if (preparationWasActive) {
+            scheduleEngineCleanup(generation, clearTracks = true, closeOutput = true)
+        } else {
+            audio.resetTransport()
+            audio.clearTracks()
+            audio.close()
+        }
+        _state.update {
+            it.copy(
+                diagnostics = EngineDiagnostics(requestedSampleRate = requestedSampleRate),
+                timelineCursorFrames = 0,
+                tracks = it.tracks.map { track -> track.copy(peak = 0f) },
+                safetyStatus = SafetyStatus.UNSAFE,
+                message = uiText(spanish, english),
+            )
+        }
+    }
+
+    private fun onAudioFocusLost(loss: AudioFocusLoss) {
+        viewModelScope.launch {
+            val reasonEs = if (loss == AudioFocusLoss.PERMANENT) "FOCO DE AUDIO PERDIDO" else "FOCO DE AUDIO INTERRUMPIDO"
+            val reasonEn = if (loss == AudioFocusLoss.PERMANENT) "AUDIO FOCUS LOST" else "AUDIO FOCUS INTERRUPTED"
+            stopForRoutingRevalidation(
+                "$reasonEs · reproducción detenida; pulsa Play para revalidar",
+                "$reasonEn · playback stopped; press Play to revalidate",
+            )
+        }
+    }
+
+    private fun cancelAudioPreparation(): Long {
+        val previousJob = audioPreparationJob.get()
+        val generation = audioPreparationGeneration.incrementAndGet()
+        previousJob?.cancel()
+        audioPreparationJob.compareAndSet(previousJob, null)
+        naturalCompletionAudio.set(null)
+        _state.update { current ->
+            if (current.openingOutput) current.copy(openingOutput = false) else current
+        }
+        return generation
+    }
+
+    private fun discardPreparedAudioLocked(generation: Long) {
+        audio.panic()
+        audio.resetTransport()
         audio.clearTracks()
-        loadedSelectionKey = null
+        if (closeOutputAfterPreparation.getAndSet(false)) audio.close()
+        val preparedAudio = loadedAudio.get()?.takeIf { it.generation == generation }
+        if (preparedAudio != null) loadedAudio.compareAndSet(preparedAudio, null)
+        val completionAudio = naturalCompletionAudio.get()?.takeIf { it.generation == generation }
+        if (completionAudio != null) naturalCompletionAudio.compareAndSet(completionAudio, null)
+    }
+
+    private fun scheduleEngineCleanup(generation: Long, clearTracks: Boolean, closeOutput: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            audioPreparationMutex.withLock {
+                if (generation != audioPreparationGeneration.get()) return@withLock
+                audio.panic()
+                audio.resetTransport()
+                if (clearTracks) audio.clearTracks()
+                if (closeOutput) {
+                    audio.close()
+                    closeOutputAfterPreparation.set(false)
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureAudioPreparationCurrent(generation: Long, key: String) {
+        currentCoroutineContext().ensureActive()
+        if (!audioPreparationIsCurrent(generation, audioPreparationGeneration.get(), key, selectionKey())) {
+            throw CancellationException("Audio preparation superseded")
+        }
     }
     private fun uiText(spanish: String, english: String): String =
         if (_state.value.settings.language == AppLanguage.SPANISH) spanish else english
@@ -1241,26 +1674,171 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { current -> current.copy(settings = transform(current.settings)) }
         settingsRepository.write(_state.value.settings)
     }
-    private fun saveNow() { saveJob?.cancel(); viewModelScope.launch(Dispatchers.IO) { repository.replaceProjects(_state.value.projects) } }
-    private fun scheduleSave() { saveJob?.cancel(); saveJob = viewModelScope.launch { delay(350); repository.replaceProjects(_state.value.projects) } }
+    private fun saveNow() {
+        queueProjectSave(delayMillis = 0L)
+    }
+
+    private fun scheduleSave() = queueProjectSave(delayMillis = PROJECT_SAVE_DEBOUNCE_MILLIS)
+
+    private fun queueProjectSave(delayMillis: Long) {
+        val request = PendingProjectSave(
+            revision = saveRevision.incrementAndGet(),
+            projects = _state.value.projects,
+        )
+        while (true) {
+            val current = pendingProjectSave.get()
+            if (!shouldReplacePendingSave(current?.revision, request.revision)) break
+            if (pendingProjectSave.compareAndSet(current, request)) break
+        }
+        saveDebounceJob?.cancel()
+        if (delayMillis <= 0L) {
+            launchProjectSaveDrain()
+        } else {
+            saveDebounceJob = persistenceScope.launch {
+                delay(delayMillis)
+                launchProjectSaveDrain()
+            }
+        }
+    }
+
+    private fun launchProjectSaveDrain() {
+        if (!saveDrainRunning.compareAndSet(false, true)) return
+        persistenceScope.launch {
+            var failedRevision: Long? = null
+            try {
+                while (isActive) {
+                    var persistedRequest: PendingProjectSave? = null
+                    var attemptedRevision: Long? = null
+                    try {
+                        persistenceMutex.withLock {
+                            val latest = pendingProjectSave.get() ?: return@withLock
+                            attemptedRevision = latest.revision
+                            repository.replaceProjects(latest.projects)
+                            persistedRequest = latest
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        failedRevision = attemptedRevision ?: pendingProjectSave.get()?.revision
+                        _state.update {
+                            it.copy(
+                                safetyStatus = SafetyStatus.UNSAFE,
+                                message = uiText(
+                                    "NO SE PUDO GUARDAR · conserva la app abierta y vuelve a intentar un cambio",
+                                    "SAVE FAILED · keep the app open and retry a change",
+                                ),
+                            )
+                        }
+                        break
+                    }
+                    val request = persistedRequest ?: break
+                    viewModelScope.launch {
+                        releaseUnusedReadPermissions(request.projects)
+                    }
+                    pendingProjectSave.compareAndSet(request, null)
+                }
+            } finally {
+                saveDrainRunning.set(false)
+                val pending = pendingProjectSave.get()
+                val shouldContinue = shouldContinueSaveDrain(pending?.revision, failedRevision)
+                if (shouldContinue && persistenceScope.isActive) {
+                    launchProjectSaveDrain()
+                }
+            }
+        }
+    }
+
+    private suspend fun flushPendingProjectSave() {
+        persistenceMutex.withLock {
+            val latest = pendingProjectSave.get() ?: return@withLock
+            repository.replaceProjects(latest.projects)
+            pendingProjectSave.compareAndSet(latest, null)
+        }
+    }
 
     private fun onDevicesChanged(devices: List<AudioOutputDevice>) {
         val ids = devices.map(AudioOutputDevice::id).toSet()
-        val changed = previousDeviceIds?.let { it != ids } == true && _state.value.diagnostics.outputOpen
+        val changed = previousDeviceIds?.let { it != ids } == true &&
+            (_state.value.diagnostics.outputOpen || _state.value.openingOutput)
         previousDeviceIds = ids
         if (changed) {
-            audio.panic(); performanceMode.deactivate(); audio.close(); loadedSelectionKey = null
+            val preparationWasActive = audioPreparationJob.get()?.isActive == true
+            if (preparationWasActive) closeOutputAfterPreparation.set(true)
+            val generation = cancelAudioPreparation()
+            audio.panic(); performanceMode.deactivate(); loadedAudio.set(null)
+            if (preparationWasActive) scheduleEngineCleanup(generation, clearTracks = true, closeOutput = true)
+            else {
+                audio.resetTransport()
+                audio.clearTracks()
+                audio.close()
+            }
             _state.update { it.copy(devices = devices, diagnostics = EngineDiagnostics(requestedSampleRate = requestedSampleRate), safetyStatus = SafetyStatus.UNSAFE,
                 message = uiText("RUTA CAMBIÓ · salida detenida", "ROUTE CHANGED · output stopped")) }
         } else _state.update { it.copy(devices = devices) }
     }
 
-    override fun onCleared() { hardware.stop(); performanceMode.deactivate(); audio.close(); super.onCleared() }
+    override fun onCleared() {
+        saveDebounceJob?.cancel()
+        runBlocking {
+            withTimeoutOrNull(PROJECT_SAVE_FLUSH_TIMEOUT_MILLIS) {
+                runCatching { flushPendingProjectSave() }
+            }
+        }
+        persistenceScope.cancel()
+        audioPreparationGeneration.incrementAndGet()
+        audioPreparationJob.getAndSet(null)?.cancel()
+        audio.panic()
+        hardware.stop()
+        performanceMode.setOnAudioFocusLossListener(null)
+        performanceMode.deactivate()
+        audio.close()
+        super.onCleared()
+    }
 }
 
 private const val TIMELINE_HISTORY_LIMIT = 50
 private const val MAX_TIMELINE_MARKERS = 32
 private const val VOICE_CUE_GAIN_DB = -3f
+private const val CONTENT_URI_SCHEME = "content"
+private const val PROJECT_SAVE_DEBOUNCE_MILLIS = 350L
+private const val PROJECT_SAVE_FLUSH_TIMEOUT_MILLIS = 2_000L
+private const val INSTRUMENTATION_SAFETY_PREFERENCES = "instrumentation_safety"
+private const val INSTRUMENTATION_PROTECTED_SOURCE_URIS = "protected_source_uris"
+
+internal fun sourceUriHasDurableReadAccess(scheme: String?, hasPersistedReadGrant: Boolean): Boolean =
+    !scheme.equals(CONTENT_URI_SCHEME, ignoreCase = true) || hasPersistedReadGrant
+
+internal fun unusedPersistedSourceUris(persisted: Set<String>, referenced: Set<String>): Set<String> =
+    persisted - referenced
+
+internal fun shouldReplacePendingSave(currentRevision: Long?, candidateRevision: Long): Boolean =
+    currentRevision == null || candidateRevision > currentRevision
+
+internal fun shouldContinueSaveDrain(pendingRevision: Long?, failedRevision: Long?): Boolean =
+    pendingRevision != null && (failedRevision == null || pendingRevision > failedRevision)
+
+internal fun audioPreparationIsCurrent(
+    expectedGeneration: Long,
+    currentGeneration: Long,
+    expectedSelectionKey: String,
+    currentSelectionKey: String,
+): Boolean = expectedGeneration == currentGeneration && expectedSelectionKey == currentSelectionKey
+
+internal fun shouldAdvanceAfterNaturalCompletion(
+    expectedSelectionKey: String?,
+    currentSelectionKey: String,
+    diagnostics: EngineDiagnostics,
+): Boolean = expectedSelectionKey != null &&
+    expectedSelectionKey == currentSelectionKey &&
+    !diagnostics.toneEnabled &&
+    diagnostics.durationFrames > 0 &&
+    diagnostics.renderedFrames >= diagnostics.durationFrames
+
+private fun EngineDiagnostics.stoppedAtStart(clearDuration: Boolean = false): EngineDiagnostics = copy(
+    toneEnabled = false,
+    renderedFrames = 0,
+    durationFrames = if (clearDuration) 0 else durationFrames,
+)
 
 private fun mixerTracks(master: MasterTrack?, analysisCache: Map<String, WavAnalysis>): List<MixerTrackUi> = master?.tracks?.mapIndexed { index, track ->
     val colors = longArrayOf(0xFF43D3B3, 0xFF5C8DFF, 0xFFB778FF, 0xFFF4B64A, 0xFFE95A64, 0xFF55C98A)

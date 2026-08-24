@@ -6,7 +6,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <vector>
 
 #include <oboe/Oboe.h>
 
@@ -14,11 +13,32 @@ static_assert(std::atomic<int64_t>::is_always_lock_free,
               "Realtime transport requires lock-free 64-bit integer atomics");
 static_assert(std::atomic<double>::is_always_lock_free,
               "Realtime metronome controls require lock-free 64-bit floating-point atomics");
+static_assert(std::atomic<int32_t>::is_always_lock_free,
+              "Realtime counters require lock-free 32-bit integer atomics");
+static_assert(std::atomic<float>::is_always_lock_free,
+              "Realtime mixer controls require lock-free floating-point atomics");
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "Realtime switches require lock-free boolean atomics");
 
 class AudioEngine final : public oboe::AudioStreamDataCallback,
                           public oboe::AudioStreamErrorCallback {
 public:
     static constexpr int32_t kMaxTracks = 48;
+
+    enum LoadWavResult : int32_t {
+        kLoadOk = 0,
+        kLoadBusyOrInvalidArgument = -1,
+        kLoadInvalidFileSize = -2,
+        kLoadInvalidRiffHeader = -3,
+        kLoadInvalidChunk = -4,
+        kLoadInvalidFormatMetadata = -5,
+        kLoadUnsupportedEncoding = -6,
+        kLoadInvalidSampleLayout = -7,
+        kLoadReadFailed = -8,
+        kLoadAllocationFailed = -9,
+        kLoadMemoryBudgetExceeded = -10,
+        kLoadSuperseded = -11,
+    };
 
     AudioEngine();
     bool open(int32_t requestedSampleRate, int32_t requestedChannels);
@@ -52,16 +72,18 @@ public:
     int32_t xRunCount() const;
     int64_t transportFrames() const noexcept { return transportFrames_.load(std::memory_order_relaxed); }
     int64_t durationFrames() const noexcept { return durationFrames_.load(std::memory_order_relaxed); }
-    std::array<int64_t, 3> trackMetadata(int32_t trackIndex) const noexcept;
+    std::array<int64_t, 3> trackMetadata(int32_t trackIndex) const;
     std::array<float, kMaxTracks> trackPeaks() const noexcept;
     std::string lastError() const;
 
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void*, int32_t) override;
+    void onErrorBeforeClose(oboe::AudioStream*, oboe::Result) override;
     void onErrorAfterClose(oboe::AudioStream*, oboe::Result) override;
 
 private:
     struct WavTrack {
-        std::vector<float> samples;
+        std::unique_ptr<int16_t[]> samples;
+        uint64_t sampleBytes = 0;
         int32_t channels = 0;
         int32_t sampleRate = 0;
         int64_t frameCount = 0;
@@ -69,12 +91,17 @@ private:
 
     void setError(const std::string& message);
     void recalculateDurationLocked() noexcept;
+    void waitForCallbacksToQuiesce() const noexcept;
 
     mutable std::mutex controlMutex_;
     mutable std::mutex errorMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
     std::string lastError_;
     std::array<WavTrack, kMaxTracks> tracks_{};
+    std::array<uint64_t, kMaxTracks> trackLoadGenerations_{};
+    uint64_t residentSampleBytes_ = 0;
+    uint64_t reservedSampleBytes_ = 0;
+    bool closing_ = false;
     std::array<std::atomic<float>, kMaxTracks> trackGains_{};
     std::array<std::atomic<float>, kMaxTracks> trackPans_{};
     std::array<std::atomic<float>, kMaxTracks> mainSends_{};
@@ -104,4 +131,5 @@ private:
     std::atomic<int64_t> transportFrames_{0};
     std::atomic<int64_t> durationFrames_{0};
     std::atomic<int64_t> minimumTimelineDurationFrames_{0};
+    std::atomic<int32_t> activeCallbacks_{0};
 };

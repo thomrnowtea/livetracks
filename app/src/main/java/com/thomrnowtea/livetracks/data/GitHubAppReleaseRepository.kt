@@ -24,30 +24,45 @@ class GitHubAppReleaseRepository(
     private val userAgent: String,
 ) : AppReleaseRepository {
     override suspend fun latest(includePrereleases: Boolean): AppReleaseMetadata? = withContext(Dispatchers.IO) {
-        val releases = JSONArray(readTrustedText(RELEASES_API, MAX_RELEASES_BYTES))
-        for (index in 0 until minOf(releases.length(), MAX_RELEASES_TO_INSPECT)) {
-            val release = releases.getJSONObject(index)
-            if (release.optBoolean("draft", true)) continue
-            val prerelease = release.optBoolean("prerelease", false)
-            if (prerelease && !includePrereleases) continue
-            val tag = release.optString("tag_name").trim()
-            val releaseUrl = release.optString("html_url").trim()
-            requireTrustedGitHubUrl(releaseUrl)
-            val metadataAssetUrl = release.optJSONArray("assets")
-                ?.objects()
-                ?.firstOrNull { it.optString("name") == METADATA_ASSET }
-                ?.optString("browser_download_url")
-                ?.trim()
-                ?: throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "$tag has no $METADATA_ASSET asset")
-            val metadata = parseMetadata(
-                text = readTrustedText(metadataAssetUrl, MAX_METADATA_BYTES),
-                expectedTag = tag,
-                releaseUrl = releaseUrl,
-                prerelease = prerelease,
-            )
-            return@withContext metadata
+        val releases = runCatching {
+            JSONArray(readTrustedText(RELEASES_API, MAX_RELEASES_BYTES))
+        }.getOrElse { error ->
+            if (error is UpdateRepositoryException) throw error
+            throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Invalid GitHub releases response")
         }
-        null
+        selectLatestValidRelease(sequence {
+            for (index in 0 until minOf(releases.length(), MAX_RELEASES_TO_INSPECT)) {
+                val release = releases.optJSONObject(index) ?: continue
+                if (release.optBoolean("draft", true)) continue
+                val prerelease = release.optBoolean("prerelease", false)
+                if (prerelease && !includePrereleases) continue
+                yield {
+                    val tag = release.optString("tag_name").trim()
+                    val releaseUrl = release.optString("html_url").trim()
+                    requireTrustedGitHubUrl(releaseUrl, expectedTag = tag, releasePage = true)
+                    val metadataAssetUrl = release.optJSONArray("assets")
+                        ?.objects()
+                        ?.firstOrNull { it.optString("name") == METADATA_ASSET }
+                        ?.optString("browser_download_url")
+                        ?.trim()
+                        ?: throw UpdateRepositoryException(
+                            UpdateFailure.INVALID_METADATA,
+                            "$tag has no $METADATA_ASSET asset",
+                        )
+                    requireTrustedGitHubUrl(
+                        metadataAssetUrl,
+                        expectedTag = tag,
+                        expectedAsset = METADATA_ASSET,
+                    )
+                    parseMetadata(
+                        text = readTrustedText(metadataAssetUrl, MAX_METADATA_BYTES),
+                        expectedTag = tag,
+                        releaseUrl = releaseUrl,
+                        prerelease = prerelease,
+                    )
+                }
+            }
+        })
     }
 
     private fun parseMetadata(
@@ -71,18 +86,23 @@ class GitHubAppReleaseRepository(
         ) {
             throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Release metadata fields are invalid")
         }
-        requireTrustedGitHubUrl(apkUrl, expectedTag)
-        return AppReleaseMetadata(
-            schemaVersion = schemaVersion,
-            version = version,
-            versionCode = versionCode,
-            tag = tag,
-            apkUrl = apkUrl,
-            sha256 = sha256,
-            packageName = packageName,
-            releaseUrl = releaseUrl,
-            prerelease = prerelease,
-        )
+        val metadata = runCatching {
+            AppReleaseMetadata(
+                schemaVersion = schemaVersion,
+                version = version,
+                versionCode = versionCode,
+                tag = tag,
+                apkUrl = apkUrl,
+                sha256 = sha256,
+                packageName = packageName,
+                releaseUrl = releaseUrl,
+                prerelease = prerelease,
+            )
+        }.getOrElse {
+            throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Release metadata fields are invalid")
+        }
+        requireTrustedReleaseMetadata(metadata)
+        return metadata
     }
 
     private fun readTrustedText(url: String, maxBytes: Int): String {
@@ -140,7 +160,12 @@ class GitHubAppReleaseRepository(
         throw UpdateRepositoryException(UpdateFailure.NETWORK, "Redirect resolution failed")
     }
 
-    private fun requireTrustedGitHubUrl(value: String, expectedTag: String? = null) {
+    private fun requireTrustedGitHubUrl(
+        value: String,
+        expectedTag: String? = null,
+        expectedAsset: String? = null,
+        releasePage: Boolean = false,
+    ) {
         val uri = runCatching { URI(value) }.getOrNull()
             ?: throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Invalid URL")
         if (uri.scheme != "https" || uri.userInfo != null || uri.port !in listOf(-1, 443)) {
@@ -159,8 +184,15 @@ class GitHubAppReleaseRepository(
             if (!uri.path.startsWith(prefix)) {
                 throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Unexpected release path")
             }
-            if (expectedTag != null && !uri.path.startsWith("${prefix}download/$expectedTag/")) {
-                throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "APK tag does not match metadata")
+            if (expectedTag != null) {
+                val expectedPath = if (releasePage) {
+                    "${prefix}tag/$expectedTag"
+                } else {
+                    "${prefix}download/$expectedTag/${expectedAsset ?: APK_ASSET}"
+                }
+                if (uri.path != expectedPath || uri.rawQuery != null || uri.rawFragment != null) {
+                    throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Release URL does not match metadata")
+                }
             }
         }
     }
@@ -175,6 +207,7 @@ class GitHubAppReleaseRepository(
         private const val REPOSITORY = "thomrnowtea/livetracks"
         private const val RELEASES_API = "https://api.github.com/repos/$REPOSITORY/releases?per_page=20"
         private const val METADATA_ASSET = "release.json"
+        private const val APK_ASSET = "LiveTracks.apk"
         private const val MAX_RELEASES_TO_INSPECT = 20
         private const val MAX_RELEASES_BYTES = 1024 * 1024
         private const val MAX_METADATA_BYTES = 64 * 1024
@@ -189,6 +222,50 @@ class GitHubAppReleaseRepository(
             "release-assets.githubusercontent.com",
             "github-releases.githubusercontent.com",
         )
+    }
+}
+
+internal fun selectLatestValidRelease(
+    candidates: Sequence<() -> AppReleaseMetadata>,
+): AppReleaseMetadata? {
+    var latest: AppReleaseMetadata? = null
+    for (loadCandidate in candidates) {
+        val candidate = try {
+            loadCandidate()
+        } catch (error: UpdateRepositoryException) {
+            if (error.failure == UpdateFailure.INVALID_METADATA) continue
+            throw error
+        }
+        if (latest == null || candidate.versionCode > latest.versionCode) {
+            latest = candidate
+        }
+    }
+    return latest
+}
+
+internal fun requireTrustedReleaseMetadata(release: AppReleaseMetadata) {
+    if (release.schemaVersion != GitHubAppReleaseRepository.SUPPORTED_SCHEMA ||
+        release.packageName != GitHubAppReleaseRepository.EXPECTED_PACKAGE
+    ) {
+        throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Unsupported release identity")
+    }
+    requireExactReleaseUrl(
+        release.releaseUrl,
+        "/thomrnowtea/livetracks/releases/tag/${release.tag}",
+    )
+    requireExactReleaseUrl(
+        release.apkUrl,
+        "/thomrnowtea/livetracks/releases/download/${release.tag}/LiveTracks.apk",
+    )
+}
+
+private fun requireExactReleaseUrl(value: String, expectedPath: String) {
+    val uri = runCatching { URI(value) }.getOrNull()
+    if (uri?.scheme != "https" || uri.host?.lowercase() != "github.com" ||
+        uri.userInfo != null || uri.port !in listOf(-1, 443) || uri.path != expectedPath ||
+        uri.rawQuery != null || uri.rawFragment != null
+    ) {
+        throw UpdateRepositoryException(UpdateFailure.INVALID_METADATA, "Untrusted release URL")
     }
 }
 
