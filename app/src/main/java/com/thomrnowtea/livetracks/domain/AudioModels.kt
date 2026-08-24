@@ -1,5 +1,6 @@
 package com.thomrnowtea.livetracks.domain
 
+import java.net.URI
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
@@ -25,6 +26,7 @@ data class TimelineMarker(
     val voiceLeadBeats: Int = 2,
 ) {
     init {
+        require(id.isNotBlank())
         require(label.isNotBlank())
         require(positionFrames >= 0)
         require(voiceLeadBeats in 0..16)
@@ -35,7 +37,13 @@ data class SourceMetadata(
     val channelCount: Int,
     val sampleRate: Int,
     val durationFrames: Long,
-)
+) {
+    init {
+        require(channelCount in 1..MAX_AUDIO_CHANNELS)
+        require(sampleRate in 1..MAX_AUDIO_SAMPLE_RATE)
+        require(durationFrames >= 0)
+    }
+}
 
 data class Track(
     val id: String,
@@ -58,7 +66,13 @@ data class Track(
     val type: TrackType,
 ) {
     init {
+        require(id.isNotBlank())
+        require(name.isNotBlank())
+        require(sourceUri == null || sourceUri.isValidPersistedSourceUri())
         require(pan in -1f..1f)
+        require(gainDb.isValidLevelDb())
+        require(mainSendDb.isValidSendDb())
+        require(monitorSendDb.isValidSendDb())
         require(startOffsetFrames >= 0)
         require(sourceStartFrame >= 0)
         require(sourceEndFrameExclusive == null || sourceEndFrameExclusive > sourceStartFrame)
@@ -163,6 +177,7 @@ data class MasterTrack(
     val clickReferenceTrackId: String? = null,
 ) {
     init {
+        require(id.isNotBlank())
         require(name.isNotBlank())
         require(gainDb in -60f..6f)
         require(pan in -1f..1f)
@@ -192,6 +207,7 @@ data class Project(
     val defaultMetronome: MetronomeSettings = MetronomeSettings(),
 ) {
     init {
+        require(id.isNotBlank())
         require(name.isNotBlank())
         require(masterGainDb in -60f..6f)
         require(masterPan in -1f..1f)
@@ -232,9 +248,39 @@ fun TimelineMarker.voiceCueStartFrames(metronome: MetronomeSettings): Long =
 sealed interface OutputMode {
     data object SingleMix : OutputMode
     data class StereoSplit(val inverted: Boolean = false) : OutputMode
-    data class UsbMultichannel(val outputChannels: IntArray) : OutputMode
+    class UsbMultichannel(outputChannels: IntArray) : OutputMode {
+        private val channels = outputChannels.copyOf()
+
+        init {
+            require(channels.isNotEmpty())
+            require(channels.all { it >= 0 })
+            require(channels.distinct().size == channels.size)
+        }
+
+        val outputChannels: IntArray get() = channels.copyOf()
+
+        override fun equals(other: Any?): Boolean =
+            other is UsbMultichannel && channels.contentEquals(other.channels)
+
+        override fun hashCode(): Int = channels.contentHashCode()
+        override fun toString(): String = "UsbMultichannel(outputChannels=${channels.contentToString()})"
+    }
     data object AdvancedMultipleDevices : OutputMode
 }
+
+private fun Float.isValidLevelDb(): Boolean = isFinite() && this in -60f..6f
+
+private fun Float.isValidSendDb(): Boolean = this == SILENCE_DB || isValidLevelDb()
+
+private fun String.isValidPersistedSourceUri(): Boolean {
+    if (length > MAX_SOURCE_URI_LENGTH || any(Char::isISOControl)) return false
+    val uri = runCatching { URI(this) }.getOrNull() ?: return false
+    return uri.scheme == "content" && !uri.rawAuthority.isNullOrBlank() && uri.userInfo == null && uri.rawFragment == null
+}
+
+private const val MAX_AUDIO_CHANNELS = 64
+private const val MAX_AUDIO_SAMPLE_RATE = 768_000
+private const val MAX_SOURCE_URI_LENGTH = 16_384
 
 enum class SafetyStatus { SAFE, WARNING, UNSAFE }
 

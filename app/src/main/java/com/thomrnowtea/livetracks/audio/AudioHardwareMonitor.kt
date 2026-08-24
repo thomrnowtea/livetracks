@@ -22,18 +22,39 @@ class AudioHardwareMonitor(
 ) {
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
-    private val callback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = publish()
-        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = publish()
-    }
+    private val lifecycleLock = Any()
+    private var callback: AudioDeviceCallback? = null
 
     fun start() {
-        audioManager.registerAudioDeviceCallback(callback, handler)
-        publish()
+        val registered: AudioDeviceCallback
+        synchronized(lifecycleLock) {
+            if (callback != null) return
+            registered = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = publish(this)
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = publish(this)
+            }
+            callback = registered
+            try {
+                // Registration stays inside the lifecycle lock so stop() cannot
+                // unregister before this call and leave a callback registered but
+                // no longer owned by the monitor.
+                audioManager.registerAudioDeviceCallback(registered, handler)
+            } catch (error: RuntimeException) {
+                callback = null
+                runCatching { audioManager.unregisterAudioDeviceCallback(registered) }
+                throw error
+            }
+        }
+        publish(registered)
     }
 
     fun stop() {
-        audioManager.unregisterAudioDeviceCallback(callback)
+        val registered = synchronized(lifecycleLock) {
+            callback.also { callback = null }
+        } ?: return
+        // unregister may race a callback already queued on the main looper. The
+        // identity check in publish prevents that stale callback from escaping.
+        runCatching { audioManager.unregisterAudioDeviceCallback(registered) }
     }
 
     fun nativeOutputSampleRate(): Int = audioManager
@@ -41,19 +62,28 @@ class AudioHardwareMonitor(
         ?.toIntOrNull()
         ?: 0
 
-    private fun publish() {
-        onChanged(
-            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { device ->
+    private fun publish(owner: AudioDeviceCallback) {
+        synchronized(lifecycleLock) {
+            if (callback !== owner) return
+        }
+        val snapshot = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .map { device ->
                 AudioOutputDevice(
                     id = device.id,
                     name = device.productName?.toString().orEmpty().ifBlank { "Android output" },
                     type = typeName(device.type),
-                    channelCounts = device.channelCounts.toList(),
-                    sampleRates = device.sampleRates.toList(),
-                    encodings = device.encodings.toList(),
+                    channelCounts = device.channelCounts.distinct().sorted(),
+                    sampleRates = device.sampleRates.distinct().sorted(),
+                    encodings = device.encodings.distinct().sorted(),
                 )
-            },
-        )
+            }
+            .sortedBy(AudioOutputDevice::id)
+        synchronized(lifecycleLock) {
+            if (callback !== owner) return
+            // stop() waits for an in-flight publication to finish, so it never
+            // returns while a stale hardware snapshot can still escape.
+            onChanged(snapshot)
+        }
     }
 
     private fun typeName(type: Int): String = when (type) {
@@ -68,4 +98,3 @@ class AudioHardwareMonitor(
         else -> "Android device type $type"
     }
 }
-

@@ -9,9 +9,13 @@ import com.thomrnowtea.livetracks.domain.TrackType
 import com.thomrnowtea.livetracks.domain.TimelineMarker
 import com.thomrnowtea.livetracks.domain.TimelineMarkerKind
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -28,52 +32,132 @@ class FileProjectRepository(
     private val codec: ProjectStoreCodec = ProjectStoreCodec(),
 ) : ProjectRepository {
     private val mutex = Mutex()
+    private val absoluteTarget = target.absoluteFile
+    private val directory = requireNotNull(absoluteTarget.parentFile)
+    private val temporary = File(directory, "${absoluteTarget.name}.tmp")
+    private val backup = File(directory, "${absoluteTarget.name}.bak")
 
     override suspend fun getProjects(): List<Project> = mutex.withLock {
-        withContext(Dispatchers.IO) { if (!target.exists()) emptyList() else codec.decode(target.readText()) }
+        withContext(Dispatchers.IO) {
+            if (!absoluteTarget.exists() && !temporary.exists() && !backup.exists()) return@withContext emptyList()
+            val pending = temporary.takeIf(File::isFile)?.let(::decodeCandidate)
+            if (pending?.isSuccess == true) return@withContext pending.getOrThrow()
+            if (pending?.isFailure == true) temporary.delete()
+            val primary = absoluteTarget.takeIf(File::isFile)?.let(::decodeCandidate)
+            if (primary?.isSuccess == true) {
+                return@withContext primary.getOrThrow()
+            }
+            val recovered = backup.takeIf(File::isFile)?.let(::decodeCandidate)
+            if (recovered?.isSuccess == true) return@withContext recovered.getOrThrow()
+            primary?.getOrThrow()
+            throw IllegalArgumentException("No valid project library copy is available")
+        }
     }
 
     override suspend fun replaceProjects(projects: List<Project>): Unit = mutex.withLock {
         withContext(Dispatchers.IO) {
-            target.parentFile?.mkdirs()
-            val temp = File(target.parentFile, "${target.name}.tmp")
-            temp.writeText(codec.encode(projects))
-            try {
-                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            val encoded = codec.encode(projects)
+            check(directory.mkdirs() || directory.isDirectory) {
+                "Project library directory is unavailable"
             }
+            if (absoluteTarget.isFile && decodeCandidate(absoluteTarget).isSuccess) {
+                val backupTemp = File(directory, "${backup.name}.tmp")
+                Files.copy(absoluteTarget.toPath(), backupTemp.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                sync(backupTemp)
+                moveReplacing(backupTemp, backup)
+            }
+            FileOutputStream(temporary).use { output ->
+                output.write(encoded.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            moveReplacing(temporary, absoluteTarget)
         }
+    }
+
+    private fun decodeCandidate(file: File): Result<List<Project>> =
+        runCatching {
+            require(file.length() <= MAX_LIBRARY_FILE_BYTES) { "Project library is too large" }
+            codec.decode(file.readText(Charsets.UTF_8))
+        }
+
+    private fun sync(file: File) {
+        FileOutputStream(file, true).use { it.fd.sync() }
+    }
+
+    private fun moveReplacing(from: File, to: File) {
+        try {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    private companion object {
+        const val MAX_LIBRARY_FILE_BYTES = 64L * 1024L * 1024L
     }
 }
 
 class ProjectStoreCodec {
-    fun encode(projects: List<Project>): String = buildString {
-        appendLine("LIVETRACKS\t$SCHEMA_VERSION")
-        projects.forEach { project ->
-            appendLine(listOf("PROJECT", field(project.id), field(project.name), project.masterGainDb, project.masterPan) + encodeMetronome(project.defaultMetronome))
-            project.playlist.forEach { master ->
-                appendLine(
-                    (listOf("MASTER", field(master.id), field(master.name), master.gainDb, master.pan, master.metronomeOverride != null) +
-                        encodeMetronome(master.metronomeOverride ?: project.defaultMetronome) +
-                        listOf(master.tempoGridVisible, optionalField(master.clickReferenceTrackId))).joinToString("\t"),
-                )
-                master.tracks.forEach { appendLine(encodeTrack(it)) }
-                master.markers.forEach { appendLine(encodeMarker(it)) }
-                appendLine("ENDMASTER")
-            }
-            appendLine("ENDPROJECT")
+    fun encode(projects: List<Project>): String {
+        val snapshot = projects.map { project ->
+            project.copy(playlist = project.playlist.map { master ->
+                master.copy(tracks = master.tracks.toList(), markers = master.markers.toList())
+            })
         }
+        require(snapshot.map(Project::id).distinct().size == snapshot.size) { "Duplicate project id" }
+        val payload = buildString {
+            appendLine("LIVETRACKS\t$SCHEMA_VERSION")
+            snapshot.forEach { project ->
+                appendLine(listOf("PROJECT", field(project.id), field(project.name), project.masterGainDb, project.masterPan) + encodeMetronome(project.defaultMetronome))
+                project.playlist.forEach { master ->
+                    appendLine(
+                        (listOf("MASTER", field(master.id), field(master.name), master.gainDb, master.pan, master.metronomeOverride != null) +
+                            encodeMetronome(master.metronomeOverride ?: project.defaultMetronome) +
+                            listOf(master.tempoGridVisible, optionalField(master.clickReferenceTrackId))).joinToString("\t"),
+                    )
+                    master.tracks.forEach { appendLine(encodeTrack(it)) }
+                    master.markers.forEach { appendLine(encodeMarker(it)) }
+                    appendLine("ENDMASTER")
+                }
+                appendLine("ENDPROJECT")
+            }
+        }
+        require(payload.length <= MAX_LIBRARY_CHARS) { "Project library is too large" }
+        require(payload.count { it == '\n' } + 1 <= MAX_LIBRARY_RECORDS) { "Project library has too many records" }
+        return payload + "CHECKSUM\t${sha256(payload)}\n"
     }
 
     private fun StringBuilder.appendLine(fields: List<Any>) = appendLine(fields.joinToString("\t"))
 
     fun decode(text: String): List<Project> {
-        val lines = text.lineSequence().filter(String::isNotBlank).toList()
-        val schema = lines.firstOrNull()?.substringAfter("LIVETRACKS\t", "")?.toIntOrNull()
+        require(text.length <= MAX_LIBRARY_CHARS) { "Project library is too large" }
+        val rawLines = text.lineSequence().filter(String::isNotBlank).toList()
+        require(rawLines.size <= MAX_LIBRARY_RECORDS) { "Project library has too many records" }
+        val header = rawLines.firstOrNull()?.split('\t')
+        val schema = header?.takeIf { it.size == 2 && it[0] == "LIVETRACKS" }?.get(1)?.toIntOrNull()
             ?: throw IllegalArgumentException("Unsupported library schema")
         require(schema in 1..SCHEMA_VERSION) { "Unsupported library schema" }
-        return if (schema >= 3) decodeModern(lines, schema) else migrateLegacy(lines, schema)
+        val lines = if (schema == SCHEMA_VERSION) verifiedCurrentLines(text) else rawLines
+        val projects = if (schema >= 3) decodeModern(lines, schema) else migrateLegacy(lines, schema)
+        require(projects.map(Project::id).distinct().size == projects.size) { "Duplicate project id" }
+        return projects
+    }
+
+    private fun verifiedCurrentLines(text: String): List<String> {
+        val lines = text.split('\n')
+        require(lines.lastOrNull()?.isEmpty() == true) { "Missing project library checksum terminator" }
+        val records = lines.dropLast(1)
+        require(records.none(String::isBlank)) { "Blank records are not allowed" }
+        val checksumRecord = records.lastOrNull()?.split('\t')
+        require(checksumRecord?.size == 2 && checksumRecord[0] == "CHECKSUM" && SHA_256.matches(checksumRecord[1])) {
+            "Missing project library checksum"
+        }
+        val payloadLines = records.dropLast(1)
+        val payload = payloadLines.joinToString("\n", postfix = "\n")
+        require(MessageDigest.isEqual(sha256(payload).hexToBytes(), checksumRecord[1].hexToBytes())) {
+            "Project library checksum mismatch"
+        }
+        return payloadLines
     }
 
     private fun decodeModern(lines: List<String>, schema: Int): List<Project> {
@@ -91,7 +175,7 @@ class ProjectStoreCodec {
                 val markers = mutableListOf<TimelineMarker>()
                 while (index < lines.size && lines[index] != "ENDMASTER") {
                     val line = lines[index++]
-                    if (schema >= 5 && line.startsWith("MARKER\t")) markers += decodeMarker(line) else tracks += decodeTrack(line)
+                    if (schema >= 5 && line.startsWith("MARKER\t")) markers += decodeMarker(line) else tracks += decodeTrack(line, schema)
                 }
                 require(index < lines.size && lines[index++] == "ENDMASTER") { "Missing master terminator" }
                 val hasOverride = masterFields[5].toBooleanStrict()
@@ -128,7 +212,7 @@ class ProjectStoreCodec {
             val expected = if (schema == 1) 6 else 9
             require(song.size == expected && song[0] == "SONG") { "Corrupt song record" }
             val tracks = mutableListOf<Track>()
-            while (index < lines.size && lines[index] != "END") tracks += decodeTrack(lines[index++])
+            while (index < lines.size && lines[index] != "END") tracks += decodeTrack(lines[index++], schema)
             require(index < lines.size && lines[index++] == "END") { "Missing song terminator" }
             val legacyMetronome = MetronomeSettings(
                 enabled = if (schema == 1) false else song[6].toBooleanStrict(),
@@ -184,9 +268,10 @@ class ProjectStoreCodec {
         )
     }
 
-    private fun decodeTrack(line: String): Track {
+    private fun decodeTrack(line: String, schema: Int): Track {
         val value = line.split('\t')
-        require(value.size in setOf(16, 18) && value[0] == "TRACK") { "Corrupt track record" }
+        val expectedSize = if (schema >= 4) 18 else 16
+        require(value.size == expectedSize && value[0] == "TRACK") { "Corrupt track record" }
         val channels = value[4].toInt()
         val modern = value.size == 18
         val offsetIndex = if (modern) 9 else 7
@@ -202,9 +287,25 @@ class ProjectStoreCodec {
     }
 
     private fun field(value: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray())
-    private fun unfield(value: String) = Base64.getUrlDecoder().decode(value).toString(Charsets.UTF_8)
+    private fun unfield(value: String): String = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(Base64.getUrlDecoder().decode(value)))
+        .toString()
     private fun optionalField(value: String?) = value?.let(::field) ?: "-"
     private fun optionalUnfield(value: String) = value.takeUnless { it == "-" }?.let(::unfield)
 
-    companion object { const val SCHEMA_VERSION = 6 }
+    private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+    private fun String.hexToBytes(): ByteArray =
+        ByteArray(length / 2) { index -> substring(index * 2, index * 2 + 2).toInt(16).toByte() }
+
+    companion object {
+        const val SCHEMA_VERSION = 7
+        private const val MAX_LIBRARY_CHARS = 64 * 1024 * 1024
+        private const val MAX_LIBRARY_RECORDS = 100_000
+        private val SHA_256 = Regex("^[0-9a-f]{64}$")
+    }
 }

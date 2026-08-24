@@ -106,13 +106,13 @@ La distribución oficial se realiza mediante [GitHub Releases](https://github.co
 3. Autoriza a Android a instalar desde esa fuente cuando lo solicite.
 4. Para futuras versiones usa **Ajustes → Acerca de → Buscar actualizaciones**.
 
-El actualizador no instala silenciosamente. Antes de abrir el instalador de Android valida HTTPS, metadata, versión, package id, SHA-256 y el mismo certificado de firma de la app instalada.
+El actualizador no instala silenciosamente. Evalúa todas las releases elegibles de GitHub, ignora individualmente las entradas inválidas y ofrece el mayor código de versión Android válido sin depender del orden de la API. Antes de abrir el instalador de Android valida HTTPS, metadata, versión, package id, SHA-256 y el mismo certificado de firma de la app instalada.
 
 ## Estado actual y límites
 
 Los APK oficiales incluyen código nativo para ARM de 32 bits (`armeabi-v7a`), ARM de 64 bits (`arm64-v8a`) y emulador (`x86_64`). El soporte de empaquetado permite instalar en esas familias de CPU, pero no certifica el hardware de audio de un dispositivo físico.
 
-La versión alpha precarga cada archivo en memoria, con un máximo de 16 stems y 512 MB decodificados por archivo. El menor espacio de direcciones y la memoria disponible en muchos equipos de 32 bits hacen especialmente importante probar primero con archivos cortos y conservadores. El streaming por ring buffers, el servicio de reproducción foreground, la validación física de Stereo Split/USB y el Live Mode ampliado siguen pendientes.
+La versión alpha todavía precarga cada fuente completa en lugar de reproducirla por streaming. Los datos decodificados se conservan como PCM16 detrás de un límite agregado del motor de 192 MiB en procesos de 32 bits y 384 MiB en procesos de 64 bits; por eso los assets largos o numerosos pueden rechazarse antes de Play. El streaming por ring buffers, el servicio de reproducción foreground, la validación física de Stereo Split/USB, la validación de Modo Exclusivo en distintos OEM y el Live Mode ampliado siguen pendientes.
 
 La fuente de verdad sobre lo implementado es [Implementation status](docs/STATUS.md). Las afirmaciones de compatibilidad física viven en [Hardware compatibility](docs/HARDWARE_COMPATIBILITY.md); una prueba en emulador no se presenta como validación de escenario.
 
@@ -131,6 +131,8 @@ $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+En un AVD de trabajo con datos, ejecuta la instrumentación Compose mediante `./scripts/instrumentation-smoke.ps1`: actualiza los APK sin desinstalar el paquete debug y restaura la biblioteca y las preferencias al terminar. Lee [Testing](docs/TESTING.md) antes de usar cualquier tarea Gradle `connected*`.
+
 El proyecto separa `ui`, `domain`, `data`, `audio` y `cpp`; las dependencias apuntan hacia el dominio y el motor nativo nunca depende de UI o persistencia. Los builds verifican `armeabi-v7a`, `arm64-v8a` y `x86_64`.
 
 ## Documentación
@@ -141,6 +143,7 @@ El proyecto separa `ui`, `domain`, `data`, `audio` y `cpp`; las dependencias apu
 | [Architecture](docs/ARCHITECTURE.md) | Capas, flujo de datos y límites entre Kotlin/JNI/C++. |
 | [Audio engine](docs/AUDIO_ENGINE.md) | Reloj, mezcla, ruteo y restricciones de tiempo real. |
 | [Testing](docs/TESTING.md) | Gates locales, matriz de emulador y secuencia física. |
+| [Checklist de release en dispositivo real](docs/REAL_DEVICE_RELEASE_CHECKLIST.md) | Casos físicos repetibles y evidencia que debe registrarse en privado. |
 | [Releases](docs/RELEASES.md) | Versionado, firma, assets y contrato del actualizador. |
 | [Changelog](CHANGELOG.md) | Cambios por versión. |
 

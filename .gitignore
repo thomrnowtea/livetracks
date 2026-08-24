@@ -8,8 +8,10 @@
 .externalNativeBuild/
 .cxx/
 app/build/
+app/build-task-*/
 /qa-assets/
 /.tmp-*
+/debug.log
 /.archive/
 /livetracks-*.png
 /*.png

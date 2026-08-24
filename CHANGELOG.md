@@ -4,6 +4,38 @@ All notable changes will be documented here. Versions follow Semantic Versioning
 
 ## Unreleased
 
+## [0.2.0-alpha.9] - 2026-08-23
+
+### Added
+
+- Added a non-destructive Compose instrumentation suite and CLI runner that update test APKs in place, exercise both orientations and core navigation, and restore the library and preferences even after failure.
+- Added deterministic emulator smoke coverage for configured playback and continuous transition into the next playlist cue.
+- Added a protected startup state that does not expose a partially loaded or corrupt project library to the editor.
+
+### Changed
+
+- Store fully predecoded native sources as PCM16 and enforce an aggregate source-data budget of 192 MiB for 32-bit processes and 384 MiB for 64-bit processes. Long-show streaming remains pending.
+- Upgraded project persistence to checksum-protected schema v7 with bounded decoding, atomic replacement, backup recovery, and interrupted-write recovery.
+- Hardened update discovery to evaluate every eligible release, skip invalid entries individually, and select the greatest valid Android version code independently of GitHub API ordering.
+- Hardened APK installation checks around exact metadata identity, archive size, strictly newer version codes, and Android signing-certificate lineage.
+- Changed continuous-playback emulator smoke coverage from an early fixed wait to bounded polling until the second cue is selected and its transport advances, with crash checks throughout the wait.
+- Improved accessibility semantics and minimum touch targets across primary navigation, timeline controls, mixer faders, rotary controls, Settings, and Stage Mode.
+
+### Fixed
+
+- Prevented cancelled or stale audio preparation jobs from publishing JNI state or metadata after Stop, Panic, selection changes, or a newer load generation.
+- Restored safe media audio focus and reversible Do Not Disturb behavior in Exclusive Performance Mode, including interrupted-session recovery and OEM media-mute handling.
+- Bounded Android decoder artifacts with content fingerprints, cancellation cleanup, timeouts, and LRU eviction instead of allowing stale decoded files to accumulate indefinitely.
+- Serialized and atomically published voice-cue rendering so cancelled or obsolete TTS output cannot replace the active cue set.
+- Made hardware callbacks idempotent and kept route changes behind explicit output revalidation.
+- Preserved valid non-persistable audio imports while releasing only orphaned persisted SAF grants.
+- Hardened waveform parsing and cache validation against malformed, stale, non-finite, or checksum-invalid data.
+
+### Safety
+
+- Documented that three-ABI packaging and emulator verification do not certify physical routing, latency, long-session stability, or OEM-specific Exclusive Performance Mode behavior.
+- Added a repeatable private-device validation checklist for install/update, real audio, routing, Exclusive Performance Mode, timeline editing, and soak testing.
+
 ## [0.2.0-alpha.8] - 2026-08-13
 
 ### Added

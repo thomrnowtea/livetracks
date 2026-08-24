@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -75,6 +76,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -109,18 +113,24 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.Font
@@ -176,11 +186,11 @@ private val Panel = Color(0xFF202224)
 private val Raised = Color(0xFF2A2C2F)
 private val Border = Color(0xFF414448)
 private val TextMain = Color(0xFFDEDFE0)
-private val TextMuted = Color(0xFF8E9296)
-private val Mint = Color(0xFF6E8FAF)
+private val TextMuted = Color(0xFF92969A)
+private val Mint = Color(0xFF789BBB)
 private val Amber = Color(0xFFC4A15A)
-private val Red = Color(0xFFC96060)
-private val Blue = Color(0xFF607A9A)
+private val Red = Color(0xFFDE7272)
+private val Blue = Color(0xFF596F8C)
 private val Silver = Color(0xFFB8BBBE)
 private val MeterGreen = Color(0xFF7FA66A)
 
@@ -246,11 +256,29 @@ fun LiveTracksRoot(viewModel: MainViewModel = viewModel()) {
             LocalAppLanguage provides state.settings.language,
             LocalDensity provides readableDensity,
         ) {
-        Scaffold(containerColor = Bg) { insets ->
+        val snackbarHostState = remember { SnackbarHostState() }
+        LaunchedEffect(state.message, state.safetyStatus, state.loading) {
+            if (!state.loading && state.message.isNotBlank()) {
+                snackbarHostState.showSnackbar(
+                    message = state.message,
+                    withDismissAction = state.safetyStatus == SafetyStatus.UNSAFE,
+                    duration = if (state.safetyStatus == SafetyStatus.UNSAFE) {
+                        SnackbarDuration.Indefinite
+                    } else {
+                        SnackbarDuration.Short
+                    },
+                )
+            }
+        }
+        Scaffold(containerColor = Bg, snackbarHost = { SnackbarHost(snackbarHostState) }) { insets ->
             BoxWithConstraints(Modifier.fillMaxSize().padding(insets).background(Bg)) {
-                val wide = maxWidth >= 700.dp
+                val wide = maxWidth > maxHeight || maxWidth >= 700.dp
                 val addAudio = { filePicker.launch(arrayOf("audio/wav", "audio/x-wav", "audio/*")) }
-                if (state.workspace == Workspace.PLAYLIST && state.playlistPerformanceMode) {
+                if (state.loading) {
+                    StartupGate()
+                } else if (state.libraryLoadError != null) {
+                    StartupGate(state.libraryLoadError)
+                } else if (state.workspace == Workspace.PLAYLIST && state.playlistPerformanceMode) {
                     PerformancePlaylistScreen(state, viewModel)
                 } else if (wide) Row(Modifier.fillMaxSize()) {
                     SideNavigation(state.workspace, viewModel::setWorkspace)
@@ -304,20 +332,52 @@ private fun WorkspaceContent(state: MainUiState, vm: MainViewModel, addAudio: ()
 }
 
 @Composable
+private fun StartupGate(error: String? = null) {
+    Box(Modifier.fillMaxSize().background(Bg), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.widthIn(max = 460.dp).padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            VectorIcon(
+                if (error == null) R.drawable.ic_brand_mark else R.drawable.ic_ui_panic,
+                null,
+                if (error == null) Mint else Red,
+                Modifier.size(52.dp),
+            )
+            Text(
+                if (error == null) tr("Cargando biblioteca", "Loading project library") else tr("Biblioteca protegida", "Library protected"),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            if (error == null) {
+                LinearProgressIndicator(Modifier.fillMaxWidth(), color = Mint, trackColor = Border)
+            } else {
+                Text(error, color = TextMain, fontSize = 12.sp, textAlign = TextAlign.Center)
+            }
+        }
+    }
+}
+
+@Composable
 private fun BottomNavigation(active: Workspace, select: (Workspace) -> Unit) {
-    Row(Modifier.fillMaxWidth().height(52.dp).background(Color(0xFF1A1B1D)).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().height(56.dp).background(Color(0xFF1A1B1D)).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
         Workspace.entries.forEach { item ->
             val selected = item == active
             val itemLabel = item.railLabel()
             Surface(
                 onClick = { select(item) },
-                modifier = Modifier.weight(1f).fillMaxHeight().padding(horizontal = 2.dp).semantics { contentDescription = itemLabel; role = Role.Button },
+                modifier = Modifier.weight(1f).fillMaxHeight().padding(horizontal = 2.dp).semantics {
+                    contentDescription = itemLabel
+                    role = Role.Button
+                    this.selected = selected
+                },
                 color = if (selected) Mint.copy(alpha = .14f) else Color.Transparent,
                 shape = RoundedCornerShape(10.dp),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    VectorIcon(item.iconRes(), null, if (selected) Mint else TextMuted, Modifier.size(23.dp))
-                    if (selected) Box(Modifier.align(Alignment.BottomCenter).width(20.dp).height(2.dp).background(Mint, RoundedCornerShape(2.dp)))
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    VectorIcon(item.iconRes(), null, if (selected) Mint else TextMuted, Modifier.size(25.dp))
                 }
             }
         }
@@ -335,11 +395,17 @@ private fun SideNavigation(active: Workspace, select: (Workspace) -> Unit) {
             val itemLabel = item.railLabel()
             Surface(
                 onClick = { select(item) },
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 2.dp).semantics { contentDescription = itemLabel; role = Role.Button },
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 2.dp).semantics {
+                    contentDescription = itemLabel
+                    role = Role.Button
+                    this.selected = selected
+                },
                 color = if (selected) Mint.copy(alpha = .14f) else Color.Transparent,
                 shape = RoundedCornerShape(10.dp),
             ) {
-                Box(contentAlignment = Alignment.Center) { VectorIcon(item.iconRes(), null, if (selected) Mint else TextMuted, Modifier.size(25.dp)) }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    VectorIcon(item.iconRes(), null, if (selected) Mint else TextMuted, Modifier.size(25.dp))
+                }
             }
         }
     }
@@ -354,7 +420,7 @@ private fun Workspace.iconRes() = when (this) {
 @Composable private fun Workspace.railLabel() = when (this) {
     Workspace.PROJECTS -> tr("SHOWS", "SHOWS")
     Workspace.PLAYLIST -> tr("LISTA", "SETLIST")
-    Workspace.TRACK -> tr("PISTA", "TRACK")
+    Workspace.TRACK -> "STEMS"
     Workspace.SETTINGS -> tr("AJUSTES", "SETTINGS")
 }
 
@@ -408,9 +474,17 @@ private fun CompactContextBar(state: MainUiState, vm: MainViewModel) {
                 Spacer(Modifier.width(16.dp))
             }
             val live = state.diagnostics.toneEnabled
-            Box(Modifier.size(8.dp).background(if (live) Mint else Amber, CircleShape))
-            Spacer(Modifier.width(6.dp))
-            Text(if (live) "LIVE" else "READY", color = if (live) Mint else Amber, fontSize = 10.sp, fontWeight = FontWeight.Black)
+            val unsafe = state.safetyStatus == SafetyStatus.UNSAFE
+            val statusColor = when { unsafe -> Red; live -> Mint; else -> Amber }
+            val statusLabel = when { unsafe -> "UNSAFE"; live -> "LIVE"; else -> "READY" }
+            Row(
+                Modifier.semantics { contentDescription = if (unsafe) state.message else statusLabel },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(8.dp).background(statusColor, CircleShape))
+                Spacer(Modifier.width(6.dp))
+                Text(statusLabel, color = statusColor, fontSize = 10.sp, fontWeight = FontWeight.Black)
+            }
         }
     }
 }
@@ -419,7 +493,11 @@ private fun CompactContextBar(state: MainUiState, vm: MainViewModel) {
 private fun ContextModeButton(iconRes: Int, label: String, selected: Boolean, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.size(40.dp).semantics { contentDescription = label; role = Role.Button },
+        modifier = Modifier.size(44.dp).semantics {
+            contentDescription = label
+            role = Role.Button
+            this.selected = selected
+        },
         color = if (selected) Blue else Color.Transparent,
         border = BorderStroke(1.dp, if (selected) Blue else Border),
         shape = RoundedCornerShape(7.dp),
@@ -456,7 +534,7 @@ private fun AppHeader(state: MainUiState, select: (Workspace) -> Unit) {
 @Composable
 private fun NavButton(label: String, active: Boolean, onClick: () -> Unit) {
     Button(
-        onClick = onClick, modifier = Modifier.height(38.dp), contentPadding = PaddingValues(horizontal = 8.dp),
+        onClick = onClick, modifier = Modifier.height(44.dp).semantics { selected = active }, contentPadding = PaddingValues(horizontal = 8.dp),
         colors = ButtonDefaults.buttonColors(containerColor = if (active) Mint else Raised, contentColor = if (active) Bg else TextMuted),
         shape = RoundedCornerShape(8.dp),
     ) { Text(label, fontSize = 9.sp, fontWeight = FontWeight.Black, maxLines = 1) }
@@ -473,10 +551,15 @@ private fun HeaderValue(label: String, value: String) {
 @Composable
 private fun StatusPill(state: MainUiState) {
     val color = when { state.safetyStatus == SafetyStatus.UNSAFE -> Red; state.diagnostics.toneEnabled -> Mint; else -> Amber }
+    val label = when {
+        state.safetyStatus == SafetyStatus.UNSAFE -> "UNSAFE"
+        state.diagnostics.toneEnabled -> "LIVE"
+        else -> "READY"
+    }
     Surface(color = color.copy(alpha = .12f), shape = RoundedCornerShape(20.dp), border = androidx.compose.foundation.BorderStroke(1.dp, color.copy(alpha = .5f))) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(7.dp).background(color, CircleShape)); Spacer(Modifier.width(6.dp))
-            Text(if (state.diagnostics.toneEnabled) "LIVE" else "READY", color = color, fontSize = 9.sp, fontWeight = FontWeight.Black)
+            Text(label, color = color, fontSize = 9.sp, fontWeight = FontWeight.Black)
         }
     }
 }
@@ -541,7 +624,7 @@ private fun ProjectsScreen(state: MainUiState, vm: MainViewModel) {
         }
     }
     when (dialog) {
-        ProjectDialog.Create -> NameDialog(tr("Nuevo proyecto", "New project"), tr("Nombre del show", "Show name"), { dialog = null }) { vm.createProject(it); dialog = null }
+        ProjectDialog.Create -> NameDialog(tr("Nuevo proyecto", "New project"), "", { dialog = null }) { vm.createProject(it); dialog = null }
         ProjectDialog.Rename -> NameDialog(tr("Renombrar proyecto", "Rename project"), selected?.name.orEmpty(), { dialog = null }) { vm.renameSelectedProject(it); dialog = null }
         ProjectDialog.Delete -> ConfirmDialog(tr("Eliminar proyecto", "Delete project"), tr("Se quitará el proyecto y toda su configuración local.", "The project and all its local configuration will be removed."), { dialog = null }) { vm.deleteSelectedProject(); dialog = null }
         null -> Unit
@@ -591,6 +674,19 @@ private fun PlaylistScreen(state: MainUiState, vm: MainViewModel) {
                 Box {
                     DawIconButton(DawIcon.MORE, tr("Más acciones de playlist", "More setlist actions")) { playlistMenuExpanded = true }
                     DropdownMenu(expanded = playlistMenuExpanded, onDismissRequest = { playlistMenuExpanded = false }) {
+                        val selectedIndex = project.playlist.indexOfFirst { it.id == selected?.id }
+                        TimelineMenuItem(DawIcon.MOVE_UP, tr("Mover arriba", "Move up"), selectedIndex > 0) {
+                            playlistMenuExpanded = false
+                            vm.moveMasterTrack(selectedIndex, -1)
+                        }
+                        TimelineMenuItem(
+                            DawIcon.MOVE_DOWN,
+                            tr("Mover abajo", "Move down"),
+                            selectedIndex >= 0 && selectedIndex < project.playlist.lastIndex,
+                        ) {
+                            playlistMenuExpanded = false
+                            vm.moveMasterTrack(selectedIndex, 1)
+                        }
                         TimelineMenuItem(DawIcon.EDIT, tr("Renombrar pista", "Rename track"), selected != null) { playlistMenuExpanded = false; renameDialog = true }
                         TimelineMenuItem(DawIcon.DELETE, tr("Quitar pista master", "Remove master track"), selected != null, danger = true) {
                             playlistMenuExpanded = false
@@ -601,7 +697,7 @@ private fun PlaylistScreen(state: MainUiState, vm: MainViewModel) {
                 Spacer(Modifier.width(4.dp))
                 CompactIconButton(R.drawable.ic_ui_arrow_up, tr("Minimizar acciones", "Collapse actions")) { vm.setPlaylistEditBarExpanded(false) }
             }
-                } else Surface(onClick = { vm.setPlaylistEditBarExpanded(true) }, modifier = Modifier.fillMaxWidth().height(32.dp), color = Color(0xFF191B1D), shape = RoundedCornerShape(8.dp)) {
+                } else Surface(onClick = { vm.setPlaylistEditBarExpanded(true) }, modifier = Modifier.fillMaxWidth().height(44.dp), color = Color(0xFF191B1D), shape = RoundedCornerShape(8.dp)) {
             Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Playlist", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 Text("  ${project.playlist.size}", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
@@ -630,7 +726,7 @@ private fun PlaylistScreen(state: MainUiState, vm: MainViewModel) {
             }
         }
     }
-    if (addDialog) NameDialog(tr("Nueva pista master", "New master track"), tr("Nombre de la canción", "Song name"), { addDialog = false }) { vm.createMasterTrack(it); addDialog = false }
+    if (addDialog) NameDialog(tr("Nueva pista master", "New master track"), "", { addDialog = false }) { vm.createMasterTrack(it); addDialog = false }
     if (renameDialog) NameDialog(tr("Renombrar pista", "Rename track"), selected?.name.orEmpty(), { renameDialog = false }) { vm.renameSelectedMasterTrack(it); renameDialog = false }
     if (deleteDialog) ConfirmDialog(tr("Quitar pista master", "Remove master track"), tr("Se quitará de la playlist con sus stems y ajustes.", "It will be removed from the setlist with its stems and settings."), { deleteDialog = false }) { vm.deleteSelectedMasterTrack(); deleteDialog = false }
 }
@@ -659,9 +755,9 @@ private fun PlaylistRow(index: Int, item: MasterTrack, defaultMetronome: Metrono
                 ConsoleReadout("MASTER", "${formatDb(item.gainDb).replace(" dB", "")}  ${panLabel(item.pan)}", Mint)
                 TinyIconButton(R.drawable.ic_ui_arrow_up, tr("Mover arriba", "Move up"), moveUp)
                 TinyIconButton(R.drawable.ic_ui_arrow_down, tr("Mover abajo", "Move down"), moveDown)
-                DawIconButton(DawIcon.TIMELINE, tr("Abrir pista", "Open track"), onClick = open)
-                Spacer(Modifier.width(6.dp))
             }
+            DawIconButton(DawIcon.TIMELINE, tr("Abrir pista", "Open track"), onClick = open)
+            Spacer(Modifier.width(6.dp))
             Surface(onClick = go, modifier = Modifier.size(44.dp).semantics { contentDescription = playLabel; role = Role.Button }, color = if (active) Mint else Amber, shape = CircleShape) {
                 Box(contentAlignment = Alignment.Center) { VectorIcon(R.drawable.ic_ui_play, null, Bg, Modifier.size(21.dp)) }
             }
@@ -683,10 +779,11 @@ private fun PerformancePlaylistScreen(state: MainUiState, vm: MainViewModel) {
     val selectedIndex = project.playlist.indexOfFirst { it.id == master?.id }.coerceAtLeast(0)
     val live = state.diagnostics.toneEnabled
     BoxWithConstraints(Modifier.fillMaxSize().background(Bg)) {
-        val wide = maxWidth >= 700.dp
+        val landscape = maxWidth > maxHeight
+        val stageWidth = maxWidth
         Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.fillMaxWidth().height(if (wide) 56.dp else 64.dp).background(Color(0xFF101419)).padding(horizontal = 16.dp),
+                Modifier.fillMaxWidth().height(if (landscape) 56.dp else 64.dp).background(Color(0xFF101419)).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
@@ -707,9 +804,14 @@ private fun PerformancePlaylistScreen(state: MainUiState, vm: MainViewModel) {
                 Spacer(Modifier.width(12.dp))
                 DawIconButton(DawIcon.EDIT, tr("Volver a edición", "Return to edit mode")) { vm.setPlaylistPerformanceMode(false) }
             }
-            if (wide) Row(Modifier.weight(1f).fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (landscape) Row(Modifier.weight(1f).fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 PerformanceCueList(project, master, live, vm, Modifier.weight(1f).fillMaxHeight(), wide = true)
-                PerformanceTransportDeck(state, vm, Modifier.width(430.dp).fillMaxHeight(), wide = true)
+                PerformanceTransportDeck(
+                    state,
+                    vm,
+                    Modifier.width((stageWidth * .46f).coerceIn(260.dp, 430.dp)).fillMaxHeight(),
+                    wide = true,
+                )
             } else Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PerformanceCueList(project, master, live, vm, Modifier.weight(1f).fillMaxWidth(), wide = false)
                 PerformanceTransportDeck(state, vm, Modifier.fillMaxWidth().height(244.dp), wide = false)
@@ -767,16 +869,16 @@ private fun PerformanceTransportDeck(state: MainUiState, vm: MainViewModel, modi
     val fraction = if (total > 0) (position / total).toFloat().coerceIn(0f, 1f) else 0f
     val nextName = project.playlist.getOrNull(index + 1)?.name
     Surface(modifier, color = Color(0xFF0D1217), shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, Border)) {
-        Column(Modifier.fillMaxSize().padding(if (wide) 20.dp else 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.fillMaxSize().padding(if (wide) 12.dp else 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(master.name, Modifier.fillMaxWidth(), fontSize = if (wide) 20.sp else 17.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("${timeText(position)} / ${timeText(total)}", color = Mint, fontFamily = FontFamily.Monospace, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-            Slider(fraction, vm::seekToFraction, enabled = state.diagnostics.durationFrames > 0, modifier = Modifier.fillMaxWidth().height(32.dp))
+            Slider(fraction, vm::seekToFraction, enabled = state.diagnostics.durationFrames > 0, modifier = Modifier.fillMaxWidth().height(44.dp))
             Spacer(Modifier.weight(1f))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                StageControlButton(R.drawable.ic_ui_previous, tr("Pista anterior", "Previous track"), 64, canPrevious, Raised, TextMain, vm::skipToPreviousMasterTrack)
-                StageControlButton(if (state.diagnostics.toneEnabled) R.drawable.ic_ui_pause else R.drawable.ic_ui_play, tr("Reproducir o pausar", "Play or pause"), 88, !state.openingOutput, Mint, Bg, vm::playPause)
-                StageControlButton(R.drawable.ic_ui_stop, tr("Detener", "Stop"), 72, true, Red, Color.White, vm::stop)
-                StageControlButton(R.drawable.ic_ui_next, tr("Pista siguiente", "Next track"), 64, canNext, Raised, TextMain, vm::skipToNextMasterTrack)
+                StageControlButton(R.drawable.ic_ui_previous, tr("Pista anterior", "Previous track"), if (wide) 52 else 64, canPrevious, Raised, TextMain, vm::skipToPreviousMasterTrack)
+                StageControlButton(if (state.diagnostics.toneEnabled) R.drawable.ic_ui_pause else R.drawable.ic_ui_play, tr("Reproducir o pausar", "Play or pause"), if (wide) 72 else 88, !state.openingOutput, Mint, Bg, vm::playPause)
+                StageControlButton(R.drawable.ic_ui_stop, tr("Detener", "Stop"), if (wide) 60 else 72, true, Red, Bg, vm::stop)
+                StageControlButton(R.drawable.ic_ui_next, tr("Pista siguiente", "Next track"), if (wide) 52 else 64, canNext, Raised, TextMain, vm::skipToNextMasterTrack)
             }
             Spacer(Modifier.weight(1f))
             Text(nextName?.let { tr("SIGUIENTE", "NEXT") + "  ·  $it" } ?: tr("FIN DE LA PLAYLIST", "END OF SETLIST"), color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -879,15 +981,19 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
     val dpPerSecond = zoomLevels[zoomIndex]
     val density = LocalDensity.current
     val pxPerSecond = with(density) { dpPerSecond.dp.toPx() }
-    val compactScreen = LocalConfiguration.current.screenWidthDp < 600
+    val compactScreen = with(density) { LocalWindowInfo.current.containerSize.width.toDp() < 600.dp }
     var toolsExpanded by rememberSaveable(masterId) { mutableStateOf(true) }
     var labelPanelExpanded by rememberSaveable(masterId) { mutableStateOf(!compactScreen) }
     val labelWidth by animateDpAsState(
-        targetValue = if (labelPanelExpanded) 188.dp else 42.dp,
+        targetValue = if (labelPanelExpanded) 188.dp else 48.dp,
         animationSpec = tween(180),
         label = "timelineStemPanelWidth",
     )
-    val maxSeconds = maxOf(10.0, state.tracks.maxOf { it.startOffsetFrames.toDouble() / TIMELINE_SAMPLE_RATE + it.durationSeconds } + 1.0)
+    val contentDurationSeconds = state.tracks.maxOf {
+        it.startOffsetFrames.toDouble() / TIMELINE_SAMPLE_RATE + it.durationSeconds
+    }.coerceAtLeast(0.0)
+    val contentDurationFrames = (contentDurationSeconds * TIMELINE_SAMPLE_RATE).roundToLong().coerceAtLeast(0L)
+    val maxSeconds = maxOf(10.0, contentDurationSeconds + 1.0)
     var panSeconds by remember { mutableDoubleStateOf(0.0) }
     val grid = timelineGrid(dpPerSecond)
     val selected = state.tracks.firstOrNull { it.id == state.selectedTimelineTrackId }
@@ -981,8 +1087,8 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                         if (expanded) BoxWithConstraints(
                             Modifier.fillMaxWidth().height(48.dp).background(Raised),
                         ) {
-                            val showScale = maxWidth >= 340.dp
-                            val showPrimarySplit = maxWidth >= 400.dp
+                            val showScale = maxWidth >= 460.dp
+                            val showPrimarySplit = maxWidth >= 520.dp
                             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                                 DawIconButton(DawIcon.ADD, tr("Agregar stem", "Add stem"), selected = true, onClick = addStem)
                                 DawIconButton(DawIcon.UNDO, tr("Deshacer", "Undo"), enabled = state.canUndoTimeline, onClick = vm::undoTimelineEdit)
@@ -1014,6 +1120,9 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                                         }
                                         TimelineMenuItem(DawIcon.EXTRACT, tr("Enviar a pista independiente", "Send to independent track"), selected != null) {
                                             toolsMenuExpanded = false; extractDialogVisible = true
+                                        }
+                                        TimelineMenuItem(DawIcon.OPEN, tr("Reemplazar audio del stem", "Replace stem audio"), selected != null) {
+                                            toolsMenuExpanded = false; selected?.let { replaceAudio(it.id) }
                                         }
                                         TimelineMenuItem(DawIcon.MARKER, tr("Agregar marca", "Add marker"), true) {
                                             toolsMenuExpanded = false; editingMarker = null; markerDialogVisible = true
@@ -1051,7 +1160,7 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                             }
                         } else Surface(
                             onClick = { toolsExpanded = true },
-                            modifier = Modifier.fillMaxWidth().height(32.dp),
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
                             color = Color(0xFF191B1D),
                         ) {
                             Row(Modifier.fillMaxSize().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1067,7 +1176,7 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                 }
                 Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                     Column(Modifier.fillMaxSize()) {
-                        Row(Modifier.height(76.dp).fillMaxWidth()) {
+                        Row(Modifier.height(88.dp).fillMaxWidth()) {
                             Box(Modifier.width(labelWidth).fillMaxHeight().background(Color(0xFF111315)).padding(horizontal = 10.dp),
                                 contentAlignment = Alignment.CenterStart) {
                                 if (labelPanelExpanded) {
@@ -1105,14 +1214,14 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                                         markerDialogVisible = true
                                     },
                                     move = vm::setTimelineMarkerPosition,
-                                    modifier = Modifier.fillMaxWidth().height(34.dp),
+                                    modifier = Modifier.fillMaxWidth().height(44.dp),
                                 )
                                 TimelineRuler(
                                     panSeconds, visibleSeconds, pxPerSecond, grid, metronome,
                                     selectedMaster?.tempoGridVisible == true,
                                     Modifier.fillMaxWidth().weight(1f),
                                 ) { seconds ->
-                                    val frame = (seconds * TIMELINE_SAMPLE_RATE).roundToLong().coerceAtLeast(0)
+                                    val frame = (seconds * TIMELINE_SAMPLE_RATE).roundToLong().coerceIn(0L, contentDurationFrames)
                                     localCursorFrames = frame
                                     vm.setTimelineCursor(frame)
                                 }
@@ -1152,11 +1261,12 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                     val labelWidthPx = with(density) { labelWidth.toPx() }
                     val cursorSeconds = localCursorFrames.toDouble() / TIMELINE_SAMPLE_RATE
                     val cursorX = labelWidthPx + ((cursorSeconds - panSeconds) * pxPerSecond).toFloat()
+                    val playheadLabel = tr("Cursor de timeline", "Timeline playhead")
                     Canvas(Modifier.matchParentSize()) {
                         markers.forEach { marker ->
                             val markerX = labelWidthPx + ((marker.positionFrames.toDouble() / TIMELINE_SAMPLE_RATE - panSeconds) * pxPerSecond).toFloat()
                             if (markerX in labelWidthPx..size.width) {
-                                drawLine(Blue.copy(alpha = .72f), androidx.compose.ui.geometry.Offset(markerX, 34.dp.toPx()),
+                                drawLine(Blue.copy(alpha = .72f), androidx.compose.ui.geometry.Offset(markerX, 44.dp.toPx()),
                                     androidx.compose.ui.geometry.Offset(markerX, size.height), 1.dp.toPx())
                             }
                         }
@@ -1165,7 +1275,7 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                             if (snapX in labelWidthPx..size.width) {
                                 drawLine(
                                     Mint.copy(alpha = .92f),
-                                    androidx.compose.ui.geometry.Offset(snapX, 76.dp.toPx()),
+                                    androidx.compose.ui.geometry.Offset(snapX, 88.dp.toPx()),
                                     androidx.compose.ui.geometry.Offset(snapX, size.height),
                                     2.dp.toPx(),
                                 )
@@ -1178,19 +1288,30 @@ private fun TimelineEditor(state: MainUiState, vm: MainViewModel, replaceAudio: 
                     }
                     if (cursorX in labelWidthPx..with(density) { editorWidth.toPx() }) {
                         Box(
-                            Modifier.offset { IntOffset((cursorX - with(density) { 20.dp.toPx() }).roundToInt(), 0) }
-                                .size(width = 40.dp, height = 76.dp)
+                            Modifier.offset { IntOffset((cursorX - with(density) { 22.dp.toPx() }).roundToInt(), 0) }
+                                .size(width = 44.dp, height = 88.dp)
+                                .semantics {
+                                    contentDescription = playheadLabel
+                                    stateDescription = timelineTimecode(localCursorFrames)
+                                }
                                 .pointerInput(pxPerSecond, maxSeconds) {
                                     detectDragGestures(
                                         onDragStart = { cursorDragging = true },
-                                        onDragEnd = { cursorDragging = false },
-                                        onDragCancel = { cursorDragging = false },
+                                        onDragEnd = {
+                                            localCursorFrames = localCursorFrames.coerceIn(0L, contentDurationFrames)
+                                            vm.setTimelineCursor(localCursorFrames)
+                                            cursorDragging = false
+                                        },
+                                        onDragCancel = {
+                                            localCursorFrames = state.timelineCursorFrames
+                                            cursorDragging = false
+                                        },
                                     ) { change, amount ->
                                         change.consume()
                                         val deltaFrames = (amount.x / pxPerSecond * TIMELINE_SAMPLE_RATE).roundToLong()
                                         val oneMillisecond = TIMELINE_SAMPLE_RATE / 1_000L
                                         val next = (((localCursorFrames + deltaFrames).coerceAtLeast(0) + oneMillisecond / 2) /
-                                            oneMillisecond * oneMillisecond).coerceAtMost((maxSeconds * TIMELINE_SAMPLE_RATE).roundToLong())
+                                            oneMillisecond * oneMillisecond).coerceAtMost(contentDurationFrames)
                                         localCursorFrames = next
                                         vm.setTimelineCursor(next)
                                     }
@@ -1312,7 +1433,7 @@ private fun MarkerRuler(
                 val x = ((localFrame.toDouble() / TIMELINE_SAMPLE_RATE - panSeconds) * pxPerSecond).toFloat()
                 Surface(
                     onClick = { edit(marker.copy(positionFrames = localFrame)) },
-                    modifier = Modifier.offset { IntOffset(x.roundToInt(), 3) }.height(28.dp).widthIn(max = 138.dp)
+                    modifier = Modifier.offset { IntOffset(x.roundToInt(), 0) }.height(44.dp).widthIn(min = 44.dp, max = 138.dp)
                         .pointerInput(marker.id, pxPerSecond, maxFrames) {
                             detectDragGestures(
                                 onDragEnd = { move(marker.id, localFrame) },
@@ -1467,11 +1588,17 @@ private fun TimelineLaneViewport(
             val startFraction = ((visibleStart - clipStart) / track.durationSeconds).coerceIn(0.0, 1.0)
             val endFraction = ((visibleEnd - clipStart) / track.durationSeconds).coerceIn(startFraction, 1.0)
             val clipColor = Color(track.colorArgb)
+            val clipFill = clipColor.copy(alpha = if (selected) .90f else .72f)
+            val clipInk = if (clipColor.luminance() >= .34f) Bg else TextMain
+            val visualWidth = with(density) { widthPx.toDp() }
+            val hitWidth = with(density) { max(widthPx, 44.dp.toPx()).toDp() }
             Box(
                 Modifier.offset { IntOffset(startPx.roundToInt(), 0) }.padding(vertical = 8.dp)
-                    .width(with(density) { widthPx.toDp() }).fillMaxHeight()
-                    .clip(RoundedCornerShape(4.dp)).background(clipColor.copy(alpha = if (selected) .78f else .58f))
-                    .then(if (selected) Modifier.border(BorderStroke(2.dp, Silver), RoundedCornerShape(4.dp)) else Modifier)
+                    .width(hitWidth).fillMaxHeight()
+                    .semantics {
+                        contentDescription = track.name
+                        this.selected = selected
+                    }
                     .pointerInput(track.id, pxPerSecond) {
                         detectDragGestures(
                             onDragStart = {
@@ -1502,26 +1629,33 @@ private fun TimelineLaneViewport(
                         )
                     },
             ) {
-                if (track.waveformPeaks.isNotEmpty()) {
-                    Canvas(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 7.dp)) {
-                        val middle = size.height / 2f
-                        val first = (startFraction * track.waveformPeaks.size).toInt().coerceIn(0, track.waveformPeaks.lastIndex)
-                        val last = (endFraction * track.waveformPeaks.size).toInt().coerceIn(first + 1, track.waveformPeaks.size)
-                        val columns = (size.width / 2.dp.toPx()).roundToInt().coerceAtLeast(1)
-                        repeat(columns) { column ->
-                            val fraction = column.toFloat() / columns
-                            val sample = (first + fraction * (last - first - 1)).roundToInt().coerceIn(first, last - 1)
-                            val amplitude = sqrt(track.waveformPeaks[sample].coerceIn(0f, 1f)) * middle * .9f
-                            val x = column * size.width / columns
-                            drawLine(Color.White.copy(alpha = .86f), androidx.compose.ui.geometry.Offset(x, middle - amplitude),
-                                androidx.compose.ui.geometry.Offset(x, middle + amplitude), 1.25.dp.toPx(), StrokeCap.Round)
+                Box(
+                    Modifier.width(visualWidth).fillMaxHeight()
+                        .clip(RoundedCornerShape(4.dp)).background(clipFill)
+                        .then(if (selected) Modifier.border(BorderStroke(2.dp, clipInk), RoundedCornerShape(4.dp)) else Modifier),
+                ) {
+                    if (track.waveformPeaks.isNotEmpty()) {
+                        Canvas(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 7.dp)) {
+                            val middle = size.height / 2f
+                            val first = (startFraction * track.waveformPeaks.size).toInt().coerceIn(0, track.waveformPeaks.lastIndex)
+                            val last = (endFraction * track.waveformPeaks.size).toInt().coerceIn(first + 1, track.waveformPeaks.size)
+                            val columns = (size.width / 2.dp.toPx()).roundToInt().coerceAtLeast(1)
+                            repeat(columns) { column ->
+                                val fraction = column.toFloat() / columns
+                                val sample = (first + fraction * (last - first - 1)).roundToInt().coerceIn(first, last - 1)
+                                val amplitude = sqrt(track.waveformPeaks[sample].coerceIn(0f, 1f)) * middle * .9f
+                                val x = column * size.width / columns
+                                drawLine(clipInk.copy(alpha = .92f), androidx.compose.ui.geometry.Offset(x, middle - amplitude),
+                                    androidx.compose.ui.geometry.Offset(x, middle + amplitude), 1.25.dp.toPx(), StrokeCap.Round)
+                            }
                         }
+                    } else {
+                        Text(
+                            if (track.hasAudioSource) tr("Onda no disponible", "Waveform unavailable") else tr("Región vacía", "Empty region"),
+                            Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+                            color = clipInk, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                        )
                     }
-                } else {
-                    Text(
-                        if (track.hasAudioSource) tr("Onda no disponible", "Waveform unavailable") else tr("Región vacía", "Empty region"),
-                        Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
-                        color = Color.White.copy(alpha = .72f), fontSize = 9.sp, maxLines = 1)
                 }
             }
         }
@@ -1543,8 +1677,8 @@ private fun MixerConsole(tracks: List<MixerTrackUi>, vm: MainViewModel) {
         }
         return
     }
-    val configuration = LocalConfiguration.current
-    val landscape = configuration.screenWidthDp > configuration.screenHeightDp
+    val windowSize = LocalWindowInfo.current.containerSize
+    val landscape = windowSize.width > windowSize.height
     Surface(Modifier.fillMaxSize(), color = Bg, shape = RoundedCornerShape(2.dp)) {
         if (landscape) {
             LazyColumn(Modifier.fillMaxSize().padding(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1616,8 +1750,8 @@ private fun BusMixerConsole(
     setGain: (String, Float) -> Unit,
     setPan: (String, Float) -> Unit,
 ) {
-    val configuration = LocalConfiguration.current
-    val landscape = configuration.screenWidthDp > configuration.screenHeightDp
+    val windowSize = LocalWindowInfo.current.containerSize
+    val landscape = windowSize.width > windowSize.height
     Surface(Modifier.fillMaxSize(), color = Bg, shape = RoundedCornerShape(2.dp)) {
         if (landscape) {
             LazyColumn(Modifier.fillMaxSize().padding(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1669,12 +1803,12 @@ private fun LandscapeBusChannel(
                 ) {
                     Column(Modifier.weight(1f)) {
                         LabelValue(tr("NIVEL", "LEVEL"), formatDb(channel.gainDb), channelColor)
-                        HorizontalConsoleFader(channel.gainDb, { setGain(channel.id, it) }, channelColor, Modifier.fillMaxWidth())
+                        HorizontalConsoleFader(channel.gainDb, { setGain(channel.id, it) }, channelColor, tr("Nivel de ${channel.name}", "Level for ${channel.name}"), Modifier.fillMaxWidth())
                     }
                     Column(Modifier.width(82.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("PAN", color = TextMuted, fontSize = 8.sp, fontWeight = FontWeight.SemiBold)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            RotaryKnob(channel.pan, -1f..1f, { setPan(channel.id, it) }, channelColor, Modifier.size(48.dp))
+                            RotaryKnob(channel.pan, -1f..1f, { setPan(channel.id, it) }, channelColor, tr("Paneo de ${channel.name}", "Pan for ${channel.name}"), Modifier.size(48.dp))
                             Text(panLabel(channel.pan), color = channelColor, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
@@ -1708,10 +1842,10 @@ private fun PortraitBusChannel(
             }
             Text(channel.detail, Modifier.fillMaxWidth().padding(horizontal = 4.dp), color = TextMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
             HorizontalDivider(Modifier.padding(top = 4.dp), color = Border)
-            VerticalFader(channel.gainDb, { setGain(channel.id, it) }, channelColor, Modifier.weight(1f).fillMaxWidth())
+            VerticalFader(channel.gainDb, { setGain(channel.id, it) }, channelColor, tr("Nivel de ${channel.name}", "Level for ${channel.name}"), Modifier.weight(1f).fillMaxWidth())
             Text(formatDb(channel.gainDb), color = channelColor, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold)
             Row(Modifier.fillMaxWidth().height(62.dp), verticalAlignment = Alignment.CenterVertically) {
-                RotaryKnob(channel.pan, -1f..1f, { setPan(channel.id, it) }, channelColor, Modifier.size(52.dp))
+                RotaryKnob(channel.pan, -1f..1f, { setPan(channel.id, it) }, channelColor, tr("Paneo de ${channel.name}", "Pan for ${channel.name}"), Modifier.size(52.dp))
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text("PAN", color = TextMuted, fontSize = 7.sp, fontWeight = FontWeight.SemiBold)
@@ -1741,8 +1875,8 @@ private fun busChannelColor(index: Int): Color = listOf(
 @Composable
 private fun ChannelStrip(index: Int, track: MixerTrackUi, gain: (Float) -> Unit, pan: (Float) -> Unit, mute: () -> Unit, solo: () -> Unit) {
     val stripColor = Color(track.colorArgb)
-    val configuration = LocalConfiguration.current
-    val landscape = configuration.screenWidthDp > configuration.screenHeightDp
+    val windowSize = LocalWindowInfo.current.containerSize
+    val landscape = windowSize.width > windowSize.height
     Surface(
         if (landscape) Modifier.fillMaxWidth().height(142.dp) else Modifier.width(208.dp).fillMaxHeight(),
         color = if (index % 2 == 0) Panel else Color(0xFF1C1E20),
@@ -1789,12 +1923,12 @@ private fun LandscapeChannelStrip(
                 PeakMeter(track.peak, stripColor, Modifier.width(10.dp).fillMaxHeight(.82f))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
                     LabelValue(tr("NIVEL", "LEVEL"), formatDb(track.gainDb), stripColor)
-                    HorizontalConsoleFader(track.gainDb, gain, stripColor, Modifier.fillMaxWidth())
+                    HorizontalConsoleFader(track.gainDb, gain, stripColor, tr("Nivel de ${track.name}", "Level for ${track.name}"), Modifier.fillMaxWidth())
                 }
                 Column(Modifier.width(82.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("PAN", color = TextMuted, fontSize = 8.sp, fontWeight = FontWeight.SemiBold)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        RotaryKnob(track.pan, -1f..1f, pan, stripColor, Modifier.size(48.dp))
+                        RotaryKnob(track.pan, -1f..1f, pan, stripColor, tr("Paneo de ${track.name}", "Pan for ${track.name}"), Modifier.size(48.dp))
                         Text(panLabel(track.pan), color = stripColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -1833,11 +1967,11 @@ private fun PortraitChannelStrip(
             Row(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 PeakMeter(track.peak, stripColor, Modifier.width(10.dp).fillMaxHeight())
                 Spacer(Modifier.width(8.dp))
-                VerticalFader(track.gainDb, gain, stripColor, Modifier.weight(1f).fillMaxHeight())
+                VerticalFader(track.gainDb, gain, stripColor, tr("Nivel de ${track.name}", "Level for ${track.name}"), Modifier.weight(1f).fillMaxHeight())
             }
             Text(formatDb(track.gainDb), color = stripColor, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold)
             Row(Modifier.fillMaxWidth().height(62.dp), verticalAlignment = Alignment.CenterVertically) {
-                RotaryKnob(track.pan, -1f..1f, pan, stripColor, Modifier.size(52.dp))
+                RotaryKnob(track.pan, -1f..1f, pan, stripColor, tr("Paneo de ${track.name}", "Pan for ${track.name}"), Modifier.size(52.dp))
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text("PAN", color = TextMuted, fontSize = 7.sp, fontWeight = FontWeight.SemiBold)
@@ -1853,7 +1987,7 @@ private fun PortraitChannelStrip(
 }
 
 @Composable
-private fun HorizontalConsoleFader(value: Float, change: (Float) -> Unit, color: Color, modifier: Modifier = Modifier) {
+private fun HorizontalConsoleFader(value: Float, change: (Float) -> Unit, color: Color, description: String, modifier: Modifier = Modifier) {
     BoxWithConstraints(modifier.height(44.dp)) {
         val capWidth = 40.dp
         val normalized = ((value + 60f) / 66f).coerceIn(0f, 1f)
@@ -1868,7 +2002,7 @@ private fun HorizontalConsoleFader(value: Float, change: (Float) -> Unit, color:
                 activeTickColor = Color.Transparent,
                 inactiveTickColor = Color.Transparent,
             ),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().semantics { contentDescription = description },
         )
         Box(
             Modifier
@@ -1885,10 +2019,14 @@ private fun HorizontalConsoleFader(value: Float, change: (Float) -> Unit, color:
 }
 
 @Composable
-private fun VerticalFader(value: Float, change: (Float) -> Unit, color: Color, modifier: Modifier = Modifier) {
+private fun VerticalFader(value: Float, change: (Float) -> Unit, color: Color, description: String, modifier: Modifier = Modifier) {
     val currentValue by rememberUpdatedState(value)
     Canvas(
-        modifier.pointerInput(Unit) {
+        modifier.semantics {
+            contentDescription = description
+            progressBarRangeInfo = ProgressBarRangeInfo(value, -60f..6f)
+            setProgress { target -> change(target.coerceIn(-60f, 6f)); true }
+        }.pointerInput(Unit) {
             var workingValue = currentValue
             detectVerticalDragGestures(
                 onDragStart = { workingValue = currentValue },
@@ -1923,11 +2061,16 @@ private fun RotaryKnob(
     range: ClosedFloatingPointRange<Float>,
     change: (Float) -> Unit,
     color: Color,
+    description: String,
     modifier: Modifier = Modifier,
 ) {
     val currentValue by rememberUpdatedState(value)
     Canvas(
-        modifier.pointerInput(Unit) {
+        modifier.semantics {
+            contentDescription = description
+            progressBarRangeInfo = ProgressBarRangeInfo(value, range)
+            setProgress { target -> change(target.coerceIn(range.start, range.endInclusive)); true }
+        }.pointerInput(Unit) {
             var working = currentValue
             detectDragGestures(
                 onDragStart = { working = currentValue },
@@ -1968,7 +2111,7 @@ private fun KnobControl(
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(label, color = TextMuted, fontSize = 7.sp, fontWeight = FontWeight.Bold)
-        RotaryKnob(value, range, change, color, Modifier.size(size))
+        RotaryKnob(value, range, change, color, label, Modifier.size(size))
         Text(readout, color = color, fontFamily = FontFamily.Monospace, fontSize = 9.sp, fontWeight = FontWeight.Bold)
     }
 }
@@ -2034,7 +2177,7 @@ private fun MasterSectionStrip(
                 MasterSectionButton(
                     item,
                     section == item,
-                    Modifier.weight(1f).fillMaxHeight().padding(3.dp),
+                    Modifier.weight(1f).fillMaxHeight().padding(horizontal = 3.dp),
                 ) { select(item) }
             }
         }
@@ -2065,7 +2208,11 @@ private fun MasterSectionButton(item: MasterSection, selected: Boolean, modifier
     val title = item.title()
     Surface(
         onClick = click,
-        modifier = modifier.semantics { contentDescription = title; role = Role.Button },
+        modifier = modifier.semantics {
+            contentDescription = title
+            role = Role.Button
+            this.selected = selected
+        },
         color = if (selected) Mint.copy(alpha = .15f) else Color.Transparent,
         shape = RoundedCornerShape(8.dp),
     ) {
@@ -2310,7 +2457,10 @@ private fun CompactMetronomeModeChoice(
     Surface(
         onClick = click,
         enabled = enabled,
-        modifier = modifier.height(36.dp),
+        modifier = modifier.height(44.dp).semantics {
+            role = Role.Button
+            this.selected = selected
+        },
         color = if (selected) Blue.copy(alpha = .2f) else Raised,
         shape = RoundedCornerShape(7.dp),
         border = BorderStroke(1.dp, if (selected) Mint else Border),
@@ -2447,8 +2597,8 @@ private fun MetronomeClockConsole(
     update: ((MetronomeSettings) -> MetronomeSettings) -> Unit,
     modifier: Modifier,
 ) {
-    val configuration = LocalConfiguration.current
-    val portrait = configuration.screenHeightDp > configuration.screenWidthDp
+    val windowSize = LocalWindowInfo.current.containerSize
+    val portrait = windowSize.height > windowSize.width
     var previousTapMillis by remember { mutableLongStateOf(0L) }
     val tapTempo = {
         val now = SystemClock.elapsedRealtime()
@@ -2731,7 +2881,7 @@ private fun MetronomeStepButton(
     Surface(
         onClick = click,
         enabled = enabled,
-        modifier = modifier.height(38.dp).semantics { contentDescription = label; role = Role.Button },
+        modifier = modifier.height(44.dp).semantics { contentDescription = label; role = Role.Button },
         color = Panel,
         shape = RoundedCornerShape(6.dp),
         border = BorderStroke(1.dp, Border),
@@ -2794,7 +2944,7 @@ private fun RoutingHardwareModule(state: MainUiState, vm: MainViewModel, modifie
                 )
             }
             Spacer(Modifier.width(12.dp))
-            Button(onClick = vm::panic, colors = ButtonDefaults.buttonColors(containerColor = Red, contentColor = Color.White), shape = RoundedCornerShape(8.dp)) {
+            Button(onClick = vm::panic, colors = ButtonDefaults.buttonColors(containerColor = Red, contentColor = Bg), shape = RoundedCornerShape(8.dp)) {
                 Text("MUTE ALL", fontWeight = FontWeight.Black)
             }
         }
@@ -2805,7 +2955,7 @@ private enum class SettingsSection { GENERAL, METRONOME, STEMS, ABOUT }
 
 @Composable
 private fun SettingsScreen(state: MainUiState, vm: MainViewModel) {
-    var section by remember { mutableStateOf(SettingsSection.GENERAL) }
+    var section by rememberSaveable { mutableStateOf(SettingsSection.GENERAL) }
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().height(52.dp).background(Panel).padding(4.dp),
@@ -3158,7 +3308,16 @@ private fun SettingsToggle(title: String, detail: String, checked: Boolean, chan
 
 @Composable
 private fun SettingsChoice(label: String, selected: Boolean, modifier: Modifier = Modifier, click: () -> Unit) {
-    Surface(onClick = click, modifier = modifier.height(40.dp), color = if (selected) Mint else Panel, shape = RoundedCornerShape(2.dp), border = androidx.compose.foundation.BorderStroke(1.dp, if (selected) Mint else Border)) {
+    Surface(
+        onClick = click,
+        modifier = modifier.height(44.dp).semantics {
+            role = Role.Button
+            this.selected = selected
+        },
+        color = if (selected) Mint else Panel,
+        shape = RoundedCornerShape(2.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, if (selected) Mint else Border),
+    ) {
         Box(contentAlignment = Alignment.Center) { Text(label, color = if (selected) Bg else TextMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold) }
     }
 }
@@ -3183,7 +3342,7 @@ private fun AboutLine(label: String, value: String) {
 @Composable
 private fun AboutLinkLine(label: String, value: String, click: () -> Unit) {
     Surface(onClick = click, color = Color.Transparent, shape = RoundedCornerShape(2.dp)) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f), color = TextMuted, fontSize = 8.sp, fontWeight = FontWeight.Bold)
             Text(value, color = Mint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.width(8.dp))
@@ -3206,6 +3365,8 @@ private fun CompactTransport(
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
+    val windowSize = LocalWindowInfo.current.containerSize
+    val landscapeWindow = windowSize.width > windowSize.height
     val project = state.selectedProject()
     val master = state.selectedMaster()
     val masterIndex = project?.playlist?.indexOfFirst { it.id == master?.id } ?: -1
@@ -3218,8 +3379,8 @@ private fun CompactTransport(
     val fraction = if (total > 0) (position / total).toFloat().coerceIn(0f, 1f) else 0f
     Surface(color = Color(0xFF0C1116)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val compact = maxWidth < 600.dp
-            val transportHeight by animateDpAsState(if (expanded) 94.dp else if (compact) 82.dp else 60.dp, tween(180), label = "transportHeight")
+            val compact = maxWidth < 600.dp && !landscapeWindow
+            val transportHeight by animateDpAsState(if (expanded || compact) 104.dp else 60.dp, tween(180), label = "transportHeight")
             Column(Modifier.fillMaxWidth().height(transportHeight).padding(horizontal = 8.dp, vertical = 4.dp)) {
                 if (!expanded) {
                     if (compact) {
@@ -3252,7 +3413,7 @@ private fun CompactTransport(
                             seek,
                             enabled = state.diagnostics.durationFrames > 0,
                             colors = SliderDefaults.colors(thumbColor = Mint, activeTrackColor = Mint, inactiveTrackColor = Border),
-                            modifier = Modifier.fillMaxWidth().height(24.dp),
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
                         )
                     } else {
                     Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
@@ -3264,7 +3425,7 @@ private fun CompactTransport(
                         Spacer(Modifier.width(4.dp))
                         TransportIconButton(R.drawable.ic_ui_next, tr("Pista siguiente", "Next track"), canNext, next)
                         Spacer(Modifier.width(8.dp))
-                        Slider(fraction, seek, enabled = state.diagnostics.durationFrames > 0, modifier = Modifier.weight(1f).height(30.dp))
+                        Slider(fraction, seek, enabled = state.diagnostics.durationFrames > 0, modifier = Modifier.weight(1f).height(44.dp))
                         Text("${timeText(position)}/${timeText(total)}", Modifier.width(if (compact) 86.dp else 108.dp), color = Mint, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.End, maxLines = 1)
                         Spacer(Modifier.width(4.dp))
                         Box {
@@ -3310,8 +3471,8 @@ private fun CompactTransport(
                     Spacer(Modifier.width(4.dp))
                     TransportIconButton(R.drawable.ic_ui_arrow_down, tr("Minimizar transporte", "Collapse transport"), true) { expanded = false }
                 }
-                Row(Modifier.fillMaxWidth().height(34.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Slider(fraction, seek, enabled = state.diagnostics.durationFrames > 0, modifier = Modifier.weight(1f).height(30.dp))
+                Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Slider(fraction, seek, enabled = state.diagnostics.durationFrames > 0, modifier = Modifier.weight(1f).height(44.dp))
                     Text("${timeText(position)}/${timeText(total)}", Modifier.width(if (compact) 92.dp else 108.dp), color = Mint, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.End)
                     if (!compact) Text("  XR ${state.diagnostics.xRuns}", color = TextMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
                 }
@@ -3348,8 +3509,8 @@ private fun ConsolePanel(modifier: Modifier = Modifier, padding: androidx.compos
 @Composable private fun Eyebrow(text: String) = Text(text, color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Black, letterSpacing = .7.sp)
 @Composable
 private fun VectorIcon(iconRes: Int, description: String?, tint: Color, modifier: Modifier = Modifier) {
-    val configuration = LocalConfiguration.current
-    val rotateConsoleIcon = configuration.screenWidthDp > configuration.screenHeightDp &&
+    val windowSize = LocalWindowInfo.current.containerSize
+    val rotateConsoleIcon = windowSize.width > windowSize.height &&
         (iconRes == R.drawable.ic_ui_mixer || iconRes == R.drawable.ic_ui_master)
     Image(
         painterResource(iconRes),
@@ -3358,7 +3519,7 @@ private fun VectorIcon(iconRes: Int, description: String?, tint: Color, modifier
         modifier = if (rotateConsoleIcon) modifier.rotate(90f) else modifier,
     )
 }
-@Composable private fun PrimarySmall(text: String, onClick: () -> Unit) = Button(onClick = onClick, modifier = Modifier.height(40.dp), contentPadding = PaddingValues(horizontal = 14.dp), colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Bg), shape = RoundedCornerShape(8.dp)) { VectorIcon(R.drawable.ic_ui_add, null, Bg, Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text(text, fontSize = 10.sp, fontWeight = FontWeight.Black) }
+@Composable private fun PrimarySmall(text: String, onClick: () -> Unit) = Button(onClick = onClick, modifier = Modifier.height(44.dp), contentPadding = PaddingValues(horizontal = 14.dp), colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Bg), shape = RoundedCornerShape(8.dp)) { VectorIcon(R.drawable.ic_ui_add, null, Bg, Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text(text, fontSize = 10.sp, fontWeight = FontWeight.Black) }
 
 @Composable
 private fun TinyIconButton(iconRes: Int, label: String, onClick: () -> Unit) {
@@ -3374,7 +3535,7 @@ private fun TinyIconButton(iconRes: Int, label: String, onClick: () -> Unit) {
 private fun CompactIconButton(iconRes: Int, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        modifier = modifier.size(30.dp).semantics { contentDescription = label; role = Role.Button },
+        modifier = modifier.size(44.dp).semantics { contentDescription = label; role = Role.Button },
         color = Color.Transparent,
         shape = RoundedCornerShape(6.dp),
     ) { Box(contentAlignment = Alignment.Center) { VectorIcon(iconRes, null, TextMuted, Modifier.size(18.dp)) } }
@@ -3412,6 +3573,8 @@ private enum class DawIcon(val iconRes: Int) {
     ZOOM_IN(R.drawable.ic_ui_zoom_in),
     ZOOM_OUT(R.drawable.ic_ui_zoom_out),
     SNAP(R.drawable.ic_ui_snap),
+    MOVE_UP(R.drawable.ic_ui_arrow_up),
+    MOVE_DOWN(R.drawable.ic_ui_arrow_down),
     COLLAPSE(R.drawable.ic_ui_arrow_up),
 }
 
@@ -3503,7 +3666,7 @@ private fun DawIconButton(
     }
 }
 
-@Composable private fun SegmentButton(label: String, active: Boolean, modifier: Modifier = Modifier, click: () -> Unit) = Button(click, modifier = modifier, colors = ButtonDefaults.buttonColors(containerColor = if (active) Blue else Raised, contentColor = if (active) Color.White else TextMuted), contentPadding = PaddingValues(horizontal = 4.dp), shape = RoundedCornerShape(6.dp)) { Text(label, fontSize = 9.sp, fontWeight = FontWeight.Black, maxLines = 1) }
+@Composable private fun SegmentButton(label: String, active: Boolean, modifier: Modifier = Modifier, click: () -> Unit) = Button(click, modifier = modifier.semantics { selected = active }, colors = ButtonDefaults.buttonColors(containerColor = if (active) Blue else Raised, contentColor = if (active) Color.White else TextMuted), contentPadding = PaddingValues(horizontal = 4.dp), shape = RoundedCornerShape(6.dp)) { Text(label, fontSize = 9.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis) }
 @Composable private fun LabelValue(label: String, value: String, color: Color) = Row(Modifier.fillMaxWidth()) { Text(label, Modifier.weight(1f), color = TextMuted, fontSize = 8.sp, fontWeight = FontWeight.Bold); Text(value, color = color, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) }
 @Composable
 private fun PeakMeter(peak: Float, color: Color, modifier: Modifier) {
@@ -3512,12 +3675,12 @@ private fun PeakMeter(peak: Float, color: Color, modifier: Modifier) {
     }
 }
 
-@Composable private fun ToggleButton(label: String, active: Boolean, color: Color, click: () -> Unit, modifier: Modifier) = Button(click, modifier.height(40.dp), colors = ButtonDefaults.buttonColors(containerColor = if (active) color else Raised, contentColor = if (active) Bg else TextMuted), contentPadding = PaddingValues(0.dp), shape = RoundedCornerShape(6.dp)) { Text(label, fontWeight = FontWeight.Black, fontSize = 12.sp) }
+@Composable private fun ToggleButton(label: String, active: Boolean, color: Color, click: () -> Unit, modifier: Modifier) = Button(click, modifier.height(44.dp).semantics { selected = active }, colors = ButtonDefaults.buttonColors(containerColor = if (active) color else Raised, contentColor = if (active) Bg else TextMuted), contentPadding = PaddingValues(0.dp), shape = RoundedCornerShape(6.dp)) { Text(label, fontWeight = FontWeight.Black, fontSize = 12.sp) }
 
 @Composable
 private fun MasterFader(label: String, value: Float, change: (Float) -> Unit, modifier: Modifier) = ConsolePanel(modifier, color = Raised) {
     Eyebrow(label); Text(formatDb(value), fontFamily = FontFamily.Monospace, fontSize = 18.sp, fontWeight = FontWeight.Black)
-    VerticalFader(value, change, Mint, Modifier.weight(1f).fillMaxWidth())
+    VerticalFader(value, change, Mint, label, Modifier.weight(1f).fillMaxWidth())
 }
 
 @Composable private fun ControlCard(label: String, value: String, modifier: Modifier, content: @Composable ColumnScope.() -> Unit) = ConsolePanel(modifier, color = Raised) { Eyebrow(label); Text(value, fontFamily = FontFamily.Monospace, fontSize = 22.sp, fontWeight = FontWeight.Black); Spacer(Modifier.height(10.dp)); content() }
@@ -3572,9 +3735,12 @@ private fun StemSourceDialog(dismiss: () -> Unit, importAudio: () -> Unit, creat
                 OutlinedButton(onClick = createEmpty, modifier = Modifier.fillMaxWidth().height(48.dp)) {
                     Text(tr("STEM VACÍO", "EMPTY STEM"), fontWeight = FontWeight.Bold)
                 }
+                TextButton(onClick = dismiss, modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp)) {
+                    Text(tr("CANCELAR", "CANCEL"))
+                }
             }
         },
-        dismissButton = { TextButton(onClick = dismiss) { Text(tr("CANCELAR", "CANCEL")) } },
+        dismissButton = {},
     )
 }
 
@@ -3583,12 +3749,15 @@ private fun EmptyStemDialog(dismiss: () -> Unit, confirm: (String, Double) -> Un
     var name by remember { mutableStateOf("") }
     var duration by remember { mutableStateOf("30") }
     val seconds = duration.replace(',', '.').toDoubleOrNull()
-    val valid = name.isNotBlank() && seconds != null && seconds in 0.001..86_400.0
+    val valid = seconds != null && seconds in 0.001..86_400.0
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text(tr("Nuevo stem vacío", "New empty stem")) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -3636,6 +3805,7 @@ private fun TimelineMarkerDialog(
                 OutlinedTextField(
                     value = label,
                     onValueChange = { label = it.take(48) },
+                    modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text(tr("Texto hablado y visible", "Visible and spoken text")) },
                     supportingText = { Text(tr("Ej.: Estribillo, Puente, Solo", "E.g. Chorus, Bridge, Solo")) },

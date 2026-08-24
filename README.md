@@ -106,13 +106,13 @@ Official builds are distributed through [GitHub Releases](https://github.com/tho
 3. Allow Android to install apps from that source when prompted.
 4. For future versions, use **Settings → About → Check for updates**.
 
-The updater never installs silently. Before opening Android's package installer, it validates HTTPS metadata, version, package id, SHA-256, and the APK signing certificate against the installed app.
+The updater never installs silently. It evaluates all eligible GitHub releases, ignores malformed entries individually, and offers the greatest valid Android version code regardless of API order. Before opening Android's package installer, it validates HTTPS metadata, version, package id, SHA-256, and the APK signing certificate against the installed app.
 
 ## Current status and limitations
 
 Official APKs include 32-bit ARM (`armeabi-v7a`), 64-bit ARM (`arm64-v8a`), and emulator (`x86_64`) native code. Packaging support allows installation on those CPU families but is not a physical audio-hardware certification.
 
-The alpha release preloads audio into memory, with a maximum of 16 stems and 512 MB of decoded data per file. The smaller address space and memory budgets of many 32-bit devices make short, conservative test assets especially important. Decoder-worker ring buffers, foreground playback service support, physical Stereo Split/USB validation, and an expanded Live Mode remain pending.
+The alpha release still preloads each source in full rather than streaming it. Decoded source data is retained as PCM16 behind an aggregate engine cap of 192 MiB in a 32-bit process and 384 MiB in a 64-bit process; long or numerous assets may therefore be rejected before Play. Decoder-worker ring buffers, foreground playback service support, physical Stereo Split/USB validation, OEM-specific Exclusive Performance Mode validation, and an expanded Live Mode remain pending.
 
 [Implementation status](docs/STATUS.md) is the source of truth for completed and pending work. Physical compatibility claims belong in [Hardware compatibility](docs/HARDWARE_COMPATIBILITY.md); an emulator test is never presented as stage-hardware validation.
 
@@ -131,6 +131,8 @@ $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+On a populated work AVD, run Compose instrumentation through `./scripts/instrumentation-smoke.ps1`; it updates the APKs without uninstalling the debug package and restores the library and preferences after the run. See [Testing](docs/TESTING.md) before using any Gradle `connected*` task.
+
 The project separates `ui`, `domain`, `data`, `audio`, and `cpp`. Dependencies point toward the domain, and the native engine never depends on Android UI or persistence. Builds verify `armeabi-v7a`, `arm64-v8a`, and `x86_64`.
 
 ## Documentation
@@ -141,6 +143,7 @@ The project separates `ui`, `domain`, `data`, `audio`, and `cpp`. Dependencies p
 | [Architecture](docs/ARCHITECTURE.md) | Layers, data flow, and Kotlin/JNI/C++ boundaries. |
 | [Audio engine](docs/AUDIO_ENGINE.md) | Clock, mixing, routing, and realtime constraints. |
 | [Testing](docs/TESTING.md) | Local gates, emulator matrix, and physical validation sequence. |
+| [Real-device release checklist](docs/REAL_DEVICE_RELEASE_CHECKLIST.md) | Repeatable physical test cases and the evidence to record privately. |
 | [Releases](docs/RELEASES.md) | Versioning, signing, assets, and updater contract. |
 | [Changelog](CHANGELOG.md) | Notable changes by version. |
 

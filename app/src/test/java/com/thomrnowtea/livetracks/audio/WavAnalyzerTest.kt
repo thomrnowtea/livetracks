@@ -33,4 +33,24 @@ class WavAnalyzerTest {
         assertTrue(result.peaks[2] > .99f)
         assertTrue(result.peaks[1] in .49f..0.51f)
     }
+
+    @Test
+    fun `non finite float samples are treated as silence`() {
+        val samples = floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)
+        val dataBytes = samples.size * Float.SIZE_BYTES
+        val wav = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()); putInt(36 + dataBytes); put("WAVE".toByteArray())
+            put("fmt ".toByteArray()); putInt(16); putShort(3.toShort()); putShort(1.toShort())
+            putInt(48_000); putInt(48_000 * Float.SIZE_BYTES); putShort(Float.SIZE_BYTES.toShort()); putShort(32.toShort())
+            put("data".toByteArray()); putInt(dataBytes); samples.forEach { putFloat(it) }
+        }.array()
+        val file = Files.createTempFile("livetracks-non-finite", ".wav").toFile().apply {
+            writeBytes(wav)
+            deleteOnExit()
+        }
+
+        val result = FileInputStream(file).use { WavAnalyzer.analyze(it, maximumBuckets = samples.size) }
+
+        assertEquals(listOf(0f, 0f, 0f), result.peaks)
+    }
 }
